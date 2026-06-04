@@ -732,8 +732,8 @@ if ($view === 'logs') {
                             </svg>
                         </div>
                         <div class="stat-label">Total Volume Spent</div>
-                        <div class="stat-val">₹<?php echo number_format($totalSpentVal, 2); ?></div>
-                        <div class="stat-trend trend-up">Lifetime successful recharges</div>
+                        <div class="stat-val" id="dashboard-total-spent">₹<?php echo number_format($totalSpentVal, 2); ?></div>
+                        <div class="stat-trend trend-up" id="spent-trend-label">Lifetime successful recharges</div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-icon">
@@ -742,8 +742,8 @@ if ($view === 'logs') {
                             </svg>
                         </div>
                         <div class="stat-label">Successful Count</div>
-                        <div class="stat-val"><?php echo $totalSuccessCount; ?></div>
-                        <div class="stat-trend trend-up">Recharges completed</div>
+                        <div class="stat-val" id="dashboard-success-count"><?php echo $totalSuccessCount; ?></div>
+                        <div class="stat-trend trend-up" id="count-trend-label">Recharges completed</div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-icon">
@@ -752,8 +752,8 @@ if ($view === 'logs') {
                             </svg>
                         </div>
                         <div class="stat-label">Gateway Success Rate</div>
-                        <div class="stat-val"><?php echo $successRate; ?>%</div>
-                        <div class="stat-trend trend-up">Real-time health</div>
+                        <div class="stat-val" id="dashboard-success-rate"><?php echo $successRate; ?>%</div>
+                        <div class="stat-trend trend-up" id="rate-trend-label">Real-time health</div>
                     </div>
                 </div>
                 
@@ -1329,6 +1329,10 @@ fetch(apiUrl, {
                         "next": "›",
                         "last": "»"
                     }
+                },
+                "drawCallback": function(settings) {
+                    const api = this.api();
+                    calculateDashboardTotals(api);
                 }
             });
         }
@@ -1591,6 +1595,47 @@ fetch(apiUrl, {
         
         $('#total-recharge-val').text('₹' + totalRecharge.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
         $('#total-commission-val').text('₹' + totalCommission.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    }
+
+    function calculateDashboardTotals(api) {
+        if (!api) return;
+        
+        let totalSpent = 0;
+        let successCount = 0;
+        let totalAttempts = 0;
+        
+        api.rows({ filter: 'applied' }).every(function(rowIdx, tableLoop, rowLoop) {
+            totalAttempts++;
+            
+            const statusNode = api.cell(rowIdx, 7).node();
+            const statusText = $(statusNode).text().trim();
+            
+            if (statusText === 'Success') {
+                successCount++;
+                
+                const deductedNode = api.cell(rowIdx, 5).node();
+                const deductedStr = $(deductedNode).text().trim();
+                const deductedVal = parseFloat(deductedStr.replace(/[^\d.]/g, '')) || 0;
+                totalSpent += deductedVal;
+            }
+        });
+        
+        const successRate = totalAttempts > 0 ? ((successCount / totalAttempts) * 100).toFixed(1) : "100.0";
+        
+        $('#dashboard-total-spent').text('₹' + totalSpent.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+        $('#dashboard-success-count').text(successCount);
+        $('#dashboard-success-rate').text(successRate + '%');
+        
+        const todayChecked = $('#today-only-checkbox').prop('checked');
+        if (todayChecked) {
+            $('#spent-trend-label').text("Today's successful volume");
+            $('#count-trend-label').text("Today's recharges completed");
+            $('#rate-trend-label').text("Today's success rate");
+        } else {
+            $('#spent-trend-label').text("Filtered successful volume");
+            $('#count-trend-label').text("Filtered recharges completed");
+            $('#rate-trend-label').text("Filtered success rate");
+        }
     }
 
     function showDescriptionPopover(fullDesc) {
