@@ -12,4 +12,5 @@ Thumbs.db
 *.ntvs*
 *.njsproj
 *.sln
-*.swp
+# Ignore deploy log
+deploy.log
