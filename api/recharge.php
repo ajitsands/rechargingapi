@@ -52,6 +52,32 @@ function sendAPIResponse($responseCode, $responseData, $transactionId = null) {
     exit;
 }
 
+/**
+ * Retrieve the client's real IP address, accounting for Cloudflare and proxies.
+ */
+function getClientIP() {
+    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+        return $_SERVER['HTTP_CF_CONNECTING_IP'];
+    }
+    if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        $ips = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']);
+        return trim($ips[0]);
+    }
+    return $_SERVER['REMOTE_ADDR'] ?? '';
+}
+
+/**
+ * Extract the hostname from the request's HTTP Origin or Referer headers.
+ */
+function getClientDomain() {
+    $origin = $_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_REFERER'] ?? '';
+    if (empty($origin)) {
+        return '';
+    }
+    $host = parse_url($origin, PHP_URL_HOST);
+    return $host ? strtolower($host) : '';
+}
+
 $db = getDBConnection();
 
 // 1. Gather Input parameters (Supports raw JSON body, POST, and GET)
@@ -106,6 +132,39 @@ if (!$vendor) {
         'status' => 'failed',
         'message' => 'Invalid, expired, or inactive API Token.'
     ]);
+}
+
+// 3.2. IP Whitelist Validation
+if (!empty($vendor['allowed_ips'])) {
+    $clientIp = getClientIP();
+    $allowedIps = array_map('trim', explode(',', $vendor['allowed_ips']));
+    if (!in_array($clientIp, $allowedIps)) {
+        sendAPIResponse(403, [
+            'status' => 'failed',
+            'message' => "Unauthorized request IP address: {$clientIp}"
+        ]);
+    }
+}
+
+// 3.3. Domain Whitelist Validation
+if (!empty($vendor['allowed_domains'])) {
+    $clientDomain = getClientDomain();
+    $allowedDomains = array_map('trim', explode(',', strtolower($vendor['allowed_domains'])));
+    
+    $domainMatched = false;
+    foreach ($allowedDomains as $domain) {
+        if ($clientDomain === $domain || (strpos($domain, '*.') === 0 && str_ends_with($clientDomain, substr($domain, 1)))) {
+            $domainMatched = true;
+            break;
+        }
+    }
+    
+    if (!$domainMatched) {
+        sendAPIResponse(403, [
+            'status' => 'failed',
+            'message' => "Unauthorized request domain: " . ($clientDomain ?: 'Direct (No Origin Header)')
+        ]);
+    }
 }
 
 // 3.5. License Billing Enforcement Check

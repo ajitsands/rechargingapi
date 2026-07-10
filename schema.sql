@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS vendors (
     package_id INT NULL,
     logo VARCHAR(255) DEFAULT NULL,
     callback_url VARCHAR(255) NULL,
+    allowed_ips TEXT NULL,
+    allowed_domains TEXT NULL,
     rent_due DECIMAL(15, 2) DEFAULT 0.00,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (package_id) REFERENCES commission_packages(id) ON DELETE SET NULL

@@ -177,11 +177,13 @@ if (Auth::isAdminLoggedIn()) {
                 }
                 
                 $callbackUrl = trim($_POST['callback_url'] ?? '');
+                $allowedIps = trim($_POST['allowed_ips'] ?? '');
+                $allowedDomains = trim($_POST['allowed_domains'] ?? '');
                 $stmt = $db->prepare("
-                    INSERT INTO vendors (username, password_hash, company_name, wallet_balance, api_token, status, package_id, logo, callback_url)
-                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    INSERT INTO vendors (username, password_hash, company_name, wallet_balance, api_token, status, package_id, logo, callback_url, allowed_ips, allowed_domains)
+                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 ");
-                $stmt->execute([$username, $hash, $companyName, $initialBalance, $apiToken, $packageId, $logoRelativePath, $callbackUrl]);
+                $stmt->execute([$username, $hash, $companyName, $initialBalance, $apiToken, $packageId, $logoRelativePath, $callbackUrl, $allowedIps, $allowedDomains]);
                 $newVendorId = $db->lastInsertId();
                 
                 // If initial balance provided, write credit logs
@@ -957,6 +959,8 @@ if (Auth::isAdminLoggedIn()) {
         $username = trim($_POST['username'] ?? '');
         $password = trim($_POST['password'] ?? '');
         $callbackUrl = trim($_POST['callback_url'] ?? '');
+        $allowedIps = trim($_POST['allowed_ips'] ?? '');
+        $allowedDomains = trim($_POST['allowed_domains'] ?? '');
         
         if ($vendorId <= 0 || empty($companyName) || empty($username)) {
             $errorMsg = 'Vendor ID, Company Name, and Username are required.';
@@ -992,11 +996,11 @@ if (Auth::isAdminLoggedIn()) {
                             
                             if (!empty($password)) {
                                 $passHash = password_hash($password, PASSWORD_DEFAULT);
-                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, password_hash = ?, callback_url = ? WHERE id = ?");
-                                $stmt->execute([$companyName, $username, $logoRelativePath, $passHash, $callbackUrl, $vendorId]);
+                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, password_hash = ?, callback_url = ?, allowed_ips = ?, allowed_domains = ? WHERE id = ?");
+                                $stmt->execute([$companyName, $username, $logoRelativePath, $passHash, $callbackUrl, $allowedIps, $allowedDomains, $vendorId]);
                             } else {
-                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, callback_url = ? WHERE id = ?");
-                                $stmt->execute([$companyName, $username, $logoRelativePath, $callbackUrl, $vendorId]);
+                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, callback_url = ?, allowed_ips = ?, allowed_domains = ? WHERE id = ?");
+                                $stmt->execute([$companyName, $username, $logoRelativePath, $callbackUrl, $allowedIps, $allowedDomains, $vendorId]);
                             }
                         } else {
                             throw new Exception("Failed to move uploaded vendor logo.");
@@ -1007,11 +1011,11 @@ if (Auth::isAdminLoggedIn()) {
                 } else {
                     if (!empty($password)) {
                         $passHash = password_hash($password, PASSWORD_DEFAULT);
-                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, password_hash = ?, callback_url = ? WHERE id = ?");
-                        $stmt->execute([$companyName, $username, $passHash, $callbackUrl, $vendorId]);
+                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, password_hash = ?, callback_url = ?, allowed_ips = ?, allowed_domains = ? WHERE id = ?");
+                        $stmt->execute([$companyName, $username, $passHash, $callbackUrl, $allowedIps, $allowedDomains, $vendorId]);
                     } else {
-                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, callback_url = ? WHERE id = ?");
-                        $stmt->execute([$companyName, $username, $callbackUrl, $vendorId]);
+                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, callback_url = ?, allowed_ips = ?, allowed_domains = ? WHERE id = ?");
+                        $stmt->execute([$companyName, $username, $callbackUrl, $allowedIps, $allowedDomains, $vendorId]);
                     }
                 }
                 
@@ -1665,7 +1669,7 @@ if (Auth::isAdminLoggedIn()) {
                                                         <button class="btn btn-primary" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan)); border:none;" onclick="openLedgerModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>')">Ledger</button>
                                                         <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;" onclick="openFundModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars($v['company_name']); ?>')">Fund Wallet</button>
                                                         <button class="btn btn-primary" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)); border:none;" onclick="openPackageModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars($v['company_name']); ?>', '<?php echo $v['package_id'] ?? ''; ?>')">Set Package</button>
-                                                        <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: #8b5cf6; border: none;" onclick="openEditVendorModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>', '<?php echo htmlspecialchars(addslashes($v['username'])); ?>', '<?php echo htmlspecialchars(addslashes($v['callback_url'] ?? '')); ?>')">Edit Profile</button>
+                                                        <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: #8b5cf6; border: none;" onclick="openEditVendorModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>', '<?php echo htmlspecialchars(addslashes($v['username'])); ?>', '<?php echo htmlspecialchars(addslashes($v['callback_url'] ?? '')); ?>', '<?php echo htmlspecialchars(addslashes($v['allowed_ips'] ?? '')); ?>', '<?php echo htmlspecialchars(addslashes($v['allowed_domains'] ?? '')); ?>')">Edit Profile</button>
                                                         <a href="index.php?action=toggle_vendor&vendor_id=<?php echo $v['id']; ?>&current=<?php echo $v['status']; ?>" class="btn <?php echo $v['status'] === 'active' ? 'btn-danger' : 'btn-primary'; ?>" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">
                                                             <?php echo $v['status'] === 'active' ? 'Disable' : 'Enable'; ?>
                                                         </a>
@@ -1941,6 +1945,18 @@ if (Auth::isAdminLoggedIn()) {
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label">Authorized IP Addresses</label>
+                                <input type="text" name="allowed_ips" id="edit-vendor-allowed-ips" class="form-control" placeholder="e.g. 12.34.56.78, 90.12.34.56 (comma-separated, leave blank for unrestricted)">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Authorized caller IPs (comma-separated). Leave blank to allow any IP.</span>
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label">Authorized Domains (CORS/Origin)</label>
+                                <input type="text" name="allowed_domains" id="edit-vendor-allowed-domains" class="form-control" placeholder="e.g. domain.com, *.domain.com (comma-separated, leave blank for unrestricted)">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Authorized requester domains (comma-separated). Supports wildcards (e.g. *.domain.com).</span>
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">Update Logo (Image)</label>
                                 <input type="file" name="vendor_logo" class="form-control" accept="image/*">
                                 <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Upload a new logo to overwrite the current vendor logo.</span>
@@ -2009,6 +2025,18 @@ if (Auth::isAdminLoggedIn()) {
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label">Authorized IP Addresses</label>
+                                <input type="text" name="allowed_ips" class="form-control" placeholder="e.g. 12.34.56.78, 90.12.34.56 (comma-separated, leave blank for unrestricted)">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Authorized caller IPs (comma-separated). Leave blank to allow any IP.</span>
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label">Authorized Domains (CORS/Origin)</label>
+                                <input type="text" name="allowed_domains" class="form-control" placeholder="e.g. domain.com, *.domain.com (comma-separated, leave blank for unrestricted)">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Authorized requester domains (comma-separated). Supports wildcards (e.g. *.domain.com).</span>
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">Vendor Logo (Image)</label>
                                 <input type="file" name="vendor_logo" class="form-control" accept="image/*">
                                 <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Upload the logo for this vendor.</span>
@@ -2040,11 +2068,13 @@ if (Auth::isAdminLoggedIn()) {
                     document.getElementById('package-modal').classList.remove('active');
                 }
 
-                function openEditVendorModal(id, companyName, username, callbackUrl) {
+                function openEditVendorModal(id, companyName, username, callbackUrl, allowedIps, allowedDomains) {
                     document.getElementById('edit-vendor-id').value = id;
                     document.getElementById('edit-vendor-company-name').value = companyName;
                     document.getElementById('edit-vendor-username').value = username;
                     document.getElementById('edit-vendor-callback-url').value = callbackUrl;
+                    document.getElementById('edit-vendor-allowed-ips').value = allowedIps || '';
+                    document.getElementById('edit-vendor-allowed-domains').value = allowedDomains || '';
                     document.getElementById('edit-vendor-modal').classList.add('active');
                 }
                 function closeEditVendorModal() {

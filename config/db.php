@@ -226,6 +226,20 @@ function getDBConnection()
             // Column already exists, ignore
         }
 
+        // Self-healing database migration: Alter vendors table to add allowed_ips column if not exists
+        try {
+            $pdo->exec("ALTER TABLE vendors ADD COLUMN allowed_ips TEXT NULL COMMENT 'Comma-separated authorized IPs'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Alter vendors table to add allowed_domains column if not exists
+        try {
+            $pdo->exec("ALTER TABLE vendors ADD COLUMN allowed_domains TEXT NULL COMMENT 'Comma-separated authorized domains'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
         // Self-healing database migration: Create global_settings table
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS global_settings (
