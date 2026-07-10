@@ -75,27 +75,40 @@ if ($action === 'change_vendor_password' && Auth::isVendorLoggedIn()) {
     $currentPass = $_POST['current_password'] ?? '';
     $newPass = $_POST['new_password'] ?? '';
     $confirmPass = $_POST['confirm_password'] ?? '';
+    $callbackUrl = trim($_POST['callback_url'] ?? '');
 
-    if (empty($currentPass) || empty($newPass) || empty($confirmPass)) {
-        $errorMsg = 'All fields are required.';
-    } elseif ($newPass !== $confirmPass) {
-        $errorMsg = 'New password and confirmation do not match.';
-    } else {
-        try {
-            $stmt = $db->prepare("SELECT password_hash FROM vendors WHERE id = ?");
-            $stmt->execute([$vendorId]);
-            $hash = $stmt->fetchColumn();
+    // 1. Update Callback URL (always allowed)
+    try {
+        $upd = $db->prepare("UPDATE vendors SET callback_url = ? WHERE id = ?");
+        $upd->execute([$callbackUrl, $vendorId]);
+        $successMsg = 'Profile settings updated successfully!';
+    } catch (Exception $e) {
+        $errorMsg = 'Error updating callback URL: ' . $e->getMessage();
+    }
 
-            if ($hash && password_verify($currentPass, $hash)) {
-                $newHash = password_hash($newPass, PASSWORD_DEFAULT);
-                $upd = $db->prepare("UPDATE vendors SET password_hash = ? WHERE id = ?");
-                $upd->execute([$newHash, $vendorId]);
-                $successMsg = 'Your password has been changed successfully!';
-            } else {
-                $errorMsg = 'Current password verification failed.';
+    // 2. Update password if requested
+    if (!empty($currentPass) || !empty($newPass) || !empty($confirmPass)) {
+        if (empty($currentPass) || empty($newPass) || empty($confirmPass)) {
+            $errorMsg = 'All password fields are required to change password.';
+        } elseif ($newPass !== $confirmPass) {
+            $errorMsg = 'New password and confirmation do not match.';
+        } else {
+            try {
+                $stmt = $db->prepare("SELECT password_hash FROM vendors WHERE id = ?");
+                $stmt->execute([$vendorId]);
+                $hash = $stmt->fetchColumn();
+
+                if ($hash && password_verify($currentPass, $hash)) {
+                    $newHash = password_hash($newPass, PASSWORD_DEFAULT);
+                    $upd = $db->prepare("UPDATE vendors SET password_hash = ? WHERE id = ?");
+                    $upd->execute([$newHash, $vendorId]);
+                    $successMsg = 'Your settings and password have been changed successfully!';
+                } else {
+                    $errorMsg = 'Current password verification failed.';
+                }
+            } catch (Exception $e) {
+                $errorMsg = 'Error changing password: ' . $e->getMessage();
             }
-        } catch (Exception $e) {
-            $errorMsg = 'Error changing password: ' . $e->getMessage();
         }
     }
 }
@@ -181,8 +194,8 @@ if ($action === 'manual_recharge' && Auth::isVendorLoggedIn()) {
                             vendor_id, product_id, recharge_number, requested_amount, deducted_amount, 
                             selling_commission_percentage, commission_paid_to_vendor, 
                             getting_commission_percentage, admin_commission_earned, 
-                            client_txid, system_txid, status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
+                            client_txid, system_txid, status, api_provider
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)
                     ");
                     $insertTx->execute([
                         $vendorFresh['id'],
@@ -195,7 +208,8 @@ if ($action === 'manual_recharge' && Auth::isVendorLoggedIn()) {
                         $gettingCommPct,
                         $adminCommissionEarned,
                         $clientTxid,
-                        $systemTxid
+                        $systemTxid,
+                        $product['api_provider']
                     ]);
                     
                     $transactionId = $db->lastInsertId();
@@ -299,108 +313,7 @@ if ($action === 'manual_recharge' && Auth::isVendorLoggedIn()) {
     }
 }
 
-if ($action === 'manual_update_tx_status' && Auth::isVendorLoggedIn()) {
-    header('Content-Type: application/json; charset=utf-8');
-    $txId = (int)($_POST['tx_id'] ?? 0);
-    $newStatus = trim($_POST['new_status'] ?? '');
-    
-    if ($txId <= 0 || !in_array($newStatus, ['Success', 'Failed'])) {
-        echo json_encode(['success' => false, 'message' => 'Invalid parameters.']);
-        exit;
-    }
-    
-    // 1. Fetch the transaction and verify ownership
-    $txStmt = $db->prepare("
-        SELECT t.*, p.name as product_name 
-        FROM transactions t
-        JOIN products p ON t.product_id = p.id
-        WHERE t.id = ? AND t.vendor_id = ?
-    ");
-    $txStmt->execute([$txId, $vendorId]);
-    $txn = $txStmt->fetch();
-    
-    if (!$txn) {
-        echo json_encode(['success' => false, 'message' => 'Transaction not found.']);
-        exit;
-    }
-    
-    if ($txn['status'] !== 'Pending') {
-        echo json_encode(['success' => false, 'message' => 'Only Pending transactions can be manually updated.']);
-        exit;
-    }
-    
-    $deductedAmount = (float)$txn['deducted_amount'];
-    
-    if ($newStatus === 'Success') {
-        $db->beginTransaction();
-        try {
-            $updateTx = $db->prepare("UPDATE transactions SET status = 'Success' WHERE id = ?");
-            $updateTx->execute([$txId]);
-            
-            // Try to update description in wallet logs if it exists
-            $updateLog = $db->prepare("
-                UPDATE wallet_logs 
-                SET description = CONCAT(description, ' - Manual Action - Marked Success by vendor') 
-                WHERE transaction_id = ? AND type = 'Debit'
-            ");
-            $updateLog->execute([$txId]);
-            
-            $db->commit();
-            echo json_encode(['success' => true, 'message' => 'Transaction successfully marked as Success.']);
-            exit;
-        } catch (Exception $e) {
-            if ($db->inTransaction()) {
-                $db->rollBack();
-            }
-            echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
-            exit;
-        }
-        
-    } elseif ($newStatus === 'Failed') {
-        $db->beginTransaction();
-        try {
-            $lockQuery = "SELECT wallet_balance FROM vendors WHERE id = ?";
-            if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite') {
-                $lockQuery .= " FOR UPDATE";
-            }
-            $lockStmt = $db->prepare($lockQuery);
-            $lockStmt->execute([$vendorId]);
-            $vendorWallet = $lockStmt->fetch();
-            
-            $balanceBeforeRefund = (float)$vendorWallet['wallet_balance'];
-            $balanceAfterRefund = $balanceBeforeRefund + $deductedAmount;
-            
-            $updateTx = $db->prepare("UPDATE transactions SET status = 'Refunded' WHERE id = ?");
-            $updateTx->execute([$txId]);
-            
-            $refundWallet = $db->prepare("UPDATE vendors SET wallet_balance = ? WHERE id = ?");
-            $refundWallet->execute([$balanceAfterRefund, $vendorId]);
-            
-            $logLedger = $db->prepare("
-                INSERT INTO wallet_logs (vendor_id, amount, balance_before, balance_after, type, description, transaction_id)
-                VALUES (?, ?, ?, ?, 'Refund', ?, ?)
-            ");
-            $logLedger->execute([
-                $vendorId,
-                $deductedAmount,
-                $balanceBeforeRefund,
-                $balanceAfterRefund,
-                "Manual Action - Marked Failed & Refunded by vendor (recharge {$txn['system_txid']} {$txn['product_name']})",
-                $txId
-            ]);
-            
-            $db->commit();
-            echo json_encode(['success' => true, 'message' => 'Transaction marked as Failed and auto-refunded successfully.']);
-            exit;
-        } catch (Exception $e) {
-            if ($db->inTransaction()) {
-                $db->rollBack();
-            }
-            echo json_encode(['success' => false, 'message' => 'Database error during refund: ' . $e->getMessage()]);
-            exit;
-        }
-    }
-}
+
 
 // Fetch active vendor profile fresh details
 $vendor = [];
@@ -628,7 +541,7 @@ if ($view === 'logs') {
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 7a2 2 0 012 2m-2-2a2 2 0 00-2 2m2-2V9m0 8a2 2 0 012-2m-2 2a2 2 0 00-2-2m2 2v-2m-6-10V7a4 4 0 00-8 0v4h8z" />
                     </svg>
-                    Profile Security
+                    Profile & Settings
                 </a>
                 <a href="index.php?action=logout" class="nav-item" style="margin-top: auto; color: var(--color-failed);">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -669,12 +582,6 @@ if ($view === 'logs') {
                     </h1>
                 </div>
                 <div class="header-actions">
-                    <?php if ($isSandbox): ?>
-                        <div class="wallet-badge-card" style="background: rgba(245, 158, 11, 0.08); border: 1px dashed rgba(245, 158, 11, 0.3); margin-right: 0.75rem; box-shadow: 0 0 12px rgba(245, 158, 11, 0.03);">
-                            <span class="wallet-badge-label" style="color: #f59e0b; font-weight: 600;">Environment</span>
-                            <span class="wallet-badge-value" style="color: #f59e0b;">SANDBOX MOCK</span>
-                        </div>
-                    <?php endif; ?>
                     <div class="wallet-badge-card">
                         <span class="wallet-badge-label">Wallet Balance</span>
                         <span class="wallet-badge-value">₹<?php echo number_format((float)($vendor['wallet_balance'] ?? 0.0), 2); ?></span>
@@ -807,7 +714,6 @@ if ($view === 'logs') {
                                         <th style="text-align: right;">Deducted</th>
                                         <th style="text-align: right;">Commission</th>
                                         <th>Status</th>
-                                        <th style="text-align: center;">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -829,20 +735,6 @@ if ($view === 'logs') {
                                                     <span class="badge badge-failed">Failed</span>
                                                 <?php else: ?>
                                                     <span class="badge badge-pending">Pending</span>
-                                                <?php endif; ?>
-                                            </td>
-                                            <td style="text-align: center; white-space: nowrap;">
-                                                <?php if ($txn['status'] === 'Pending'): ?>
-                                                    <div style="display: flex; gap: 0.5rem; justify-content: center; align-items: center;">
-                                                        <button type="button" class="btn btn-success-sm" onclick="manualUpdateStatus(<?php echo $txn['id']; ?>, 'Success', '<?php echo $txn['system_txid']; ?>')" style="padding: 0.3rem 0.6rem; font-size: 0.75rem; border-radius: 6px; font-weight: 600; cursor: pointer; background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3); transition: all 0.2s;" onmouseover="this.style.background='rgba(16, 185, 129, 0.25)';" onmouseout="this.style.background='rgba(16, 185, 129, 0.15)';">
-                                                            ✓ Success
-                                                        </button>
-                                                        <button type="button" class="btn btn-failed-sm" onclick="manualUpdateStatus(<?php echo $txn['id']; ?>, 'Failed', '<?php echo $txn['system_txid']; ?>')" style="padding: 0.3rem 0.6rem; font-size: 0.75rem; border-radius: 6px; font-weight: 600; cursor: pointer; background: rgba(244, 63, 94, 0.15); color: var(--color-failed); border: 1px solid rgba(244, 63, 94, 0.3); transition: all 0.2s;" onmouseover="this.style.background='rgba(244, 63, 94, 0.25)';" onmouseout="this.style.background='rgba(244, 63, 94, 0.15)';">
-                                                            ✗ Fail
-                                                        </button>
-                                                    </div>
-                                                <?php else: ?>
-                                                    <span style="color: var(--text-muted); font-size: 0.85rem;">-</span>
                                                 <?php endif; ?>
                                             </td>
                                         </tr>
@@ -959,6 +851,65 @@ fetch(apiUrl, {
 .catch(err => console.error(err));</code>
                             </div>
                         </div>
+                        
+                        <!-- EXPECTED API RESPONSES -->
+                        <div class="glass-panel" style="margin-top: 1.5rem; margin-bottom: 0;">
+                            <div class="panel-header">
+                                <h3 class="panel-title">Expected API Responses</h3>
+                            </div>
+                            <div class="tab-nav" id="response-tab-nav">
+                                <button class="tab-btn active" onclick="switchResponseTab('success')">Success (200 OK)</button>
+                                <button class="tab-btn" onclick="switchResponseTab('pending')">Pending (202 Accepted)</button>
+                                <button class="tab-btn" onclick="switchResponseTab('failed')">Failed / Error (400 Bad Request)</button>
+                            </div>
+                            
+                            <div id="response-success" class="response-content">
+                                <pre style="background: #0f111a; padding: 1.25rem; border-radius: 8px; font-size: 0.78rem; color: #a6accd; max-height: 280px; overflow: auto; margin: 0; text-align: left; white-space: pre-wrap; font-family: monospace;">{
+  "status": "success",
+  "message": "Recharge completed successfully.",
+  "data": {
+    "system_txid": "TXN_1C81BD09EAE6062A",
+    "client_txid": "YOUR_UNIQUE_TX_ID_101",
+    "recharge_number": "9876543210",
+    "requested_amount": 150.00,
+    "deducted_amount": 144.75,
+    "commission_paid": 5.25,
+    "status": "Success",
+    "upstream_txid": "1632232193"
+  }
+}</pre>
+                            </div>
+                            
+                            <div id="response-pending" class="response-content" style="display: none;">
+                                <pre style="background: #0f111a; padding: 1.25rem; border-radius: 8px; font-size: 0.78rem; color: #a6accd; max-height: 280px; overflow: auto; margin: 0; text-align: left; white-space: pre-wrap; font-family: monospace;">{
+  "status": "pending",
+  "message": "Recharge is currently pending in queue.",
+  "data": {
+    "system_txid": "TXN_4D891B8F34A2C92D",
+    "client_txid": "YOUR_UNIQUE_TX_ID_101",
+    "recharge_number": "9876543210",
+    "requested_amount": 150.00,
+    "deducted_amount": 144.75,
+    "commission_paid": 5.25,
+    "status": "Pending",
+    "upstream_txid": "1632229659"
+  }
+}</pre>
+                            </div>
+                            
+                            <div id="response-failed" class="response-content" style="display: none;">
+                                <pre style="background: #0f111a; padding: 1.25rem; border-radius: 8px; font-size: 0.78rem; color: #a6accd; max-height: 280px; overflow: auto; margin: 0; text-align: left; white-space: pre-wrap; font-family: monospace;">{
+  "status": "failed",
+  "message": "Recharge failed. Funds have been refunded to your wallet.",
+  "error_detail": "Insufficient balance or invalid code",
+  "data": {
+    "system_txid": "TXN_DDB015B65442CB9C",
+    "client_txid": "YOUR_UNIQUE_TX_ID_101",
+    "status": "Refunded"
+  }
+}</pre>
+                            </div>
+                        </div>
                     </div>
                     
                     <!-- PRODUCTS & RATE LIST -->
@@ -1017,9 +968,17 @@ fetch(apiUrl, {
                 
                 function switchSnippetTab(tabId) {
                     document.querySelectorAll('.snippet-content').forEach(el => el.style.display = 'none');
-                    document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+                    document.querySelectorAll('.tab-nav:not(#response-tab-nav) .tab-btn').forEach(el => el.classList.remove('active'));
                     
                     document.getElementById('snippet-' + tabId).style.display = 'block';
+                    event.target.classList.add('active');
+                }
+
+                function switchResponseTab(tabId) {
+                    document.querySelectorAll('.response-content').forEach(el => el.style.display = 'none');
+                    document.querySelectorAll('#response-tab-nav .tab-btn').forEach(el => el.classList.remove('active'));
+                    
+                    document.getElementById('response-' + tabId).style.display = 'block';
                     event.target.classList.add('active');
                 }
                 </script>
@@ -1661,28 +1620,38 @@ fetch(apiUrl, {
     <!-- PROFILE SECURITY PASSWORD MODAL -->
     <div class="modal-overlay" id="password-modal">
         <div class="modal-content" style="max-width: 400px;">
-            <h3 class="modal-title">Change Account Password</h3>
+            <h3 class="modal-title">Profile & Settings</h3>
             <form action="index.php?view=<?php echo $view; ?>" method="POST">
                 <input type="hidden" name="action" value="change_vendor_password">
                 
                 <div class="form-group">
+                    <label class="form-label">Callback URL</label>
+                    <input type="url" name="callback_url" class="form-control" placeholder="e.g. https://yourdomain.com/callback" value="<?php echo htmlspecialchars($vendor['callback_url'] ?? ''); ?>">
+                    <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">JSON notifications will be posted here on status updates.</span>
+                </div>
+                
+                <div style="border-top:1px dashed var(--border-color); margin:1.25rem 0; padding-top:1rem;">
+                    <h4 style="font-size:0.8rem; margin:0 0 0.75rem; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.5px;">Change Password (Optional)</h4>
+                </div>
+
+                <div class="form-group">
                     <label class="form-label">Current Password</label>
-                    <input type="password" name="current_password" class="form-control" placeholder="Enter current password" required autocomplete="current-password">
+                    <input type="password" name="current_password" class="form-control" placeholder="Enter current password" autocomplete="current-password">
                 </div>
 
                 <div class="form-group">
                     <label class="form-label">New Password</label>
-                    <input type="password" name="new_password" class="form-control" placeholder="Enter new password" required autocomplete="new-password">
+                    <input type="password" name="new_password" class="form-control" placeholder="Enter new password" autocomplete="new-password">
                 </div>
 
                 <div class="form-group">
                     <label class="form-label">Confirm New Password</label>
-                    <input type="password" name="confirm_password" class="form-control" placeholder="Verify new password" required autocomplete="new-password">
+                    <input type="password" name="confirm_password" class="form-control" placeholder="Verify new password" autocomplete="new-password">
                 </div>
                 
                 <div class="modal-footer" style="margin-top: 1.5rem;">
                     <button type="button" class="btn" onclick="closePasswordModal()">Cancel</button>
-                    <button type="submit" class="btn btn-cyan">Update Password</button>
+                    <button type="submit" class="btn btn-cyan">Save Profile Settings</button>
                 </div>
             </form>
         </div>

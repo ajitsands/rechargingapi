@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS vendors (
     status ENUM('active', 'inactive') DEFAULT 'active',
     package_id INT NULL,
     logo VARCHAR(255) DEFAULT NULL,
+    callback_url VARCHAR(255) NULL,
     rent_due DECIMAL(15, 2) DEFAULT 0.00,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (package_id) REFERENCES commission_packages(id) ON DELETE SET NULL
@@ -42,6 +43,9 @@ CREATE TABLE IF NOT EXISTS products (
     getting_commission DECIMAL(5, 2) DEFAULT 0.00,
     selling_commission DECIMAL(5, 2) DEFAULT 0.00,
     company_id INT DEFAULT 1,
+    api_provider VARCHAR(50) NOT NULL DEFAULT 'mrobotics',
+    extra_params TEXT NULL COMMENT 'JSON: product-specific extra request parameters',
+    provider_codes TEXT NULL COMMENT 'JSON mapping of api_provider => operator code',
     status ENUM('active', 'inactive') DEFAULT 'active',
     FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -49,12 +53,15 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE TABLE IF NOT EXISTS api_settings (
     id INT AUTO_INCREMENT PRIMARY KEY,
     vendor_id INT NULL,
+    api_provider VARCHAR(50) NOT NULL DEFAULT 'mrobotics',
+    api_display_name VARCHAR(100) NULL,
     api_url VARCHAR(255) NOT NULL DEFAULT 'https://mrobotics.in/api/v1/recharge',
     api_token VARCHAR(255) NOT NULL,
     api_username VARCHAR(100) NULL,
+    extra_params TEXT NULL COMMENT 'JSON: request/response field mapping config',
     status ENUM('active', 'inactive') DEFAULT 'active',
     FOREIGN KEY (vendor_id) REFERENCES vendors(id) ON DELETE CASCADE,
-    UNIQUE KEY (vendor_id)
+    UNIQUE KEY (vendor_id, api_provider)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -148,5 +155,21 @@ INSERT IGNORE INTO global_settings (setting_key, setting_value) VALUES
     ('owner_charge_per_lakh', '150'),
     ('owner_due_day_of_month', '10');
 
-
-
+-- Seed default Global Upstream API configurations (MRobotics, MY SKY WALLET, Ambika)
+INSERT INTO api_settings (vendor_id, api_provider, api_display_name, api_url, api_token, api_username, extra_params, status) VALUES 
+(NULL, 'mrobotics', 'MRobotics', 'https://mrobotics.in/api/v1/recharge', 'GLOBAL_MOCK_TOKEN_12345', 'global_admin', '{"request_method":"POST","request_format":"form","field_token":"api_token","field_mobile":"mobile_no","field_operator":"company_id","operator_value_type":"numeric","field_amount":"amount","field_refid":"order_id","field_extra":"{\\"is_stv\\":\\"false\\"}","response_format":"json","response_status_field":"status","response_success_values":"success,completed,successfull","response_failed_values":"failed,failure,fail,error","response_txid_field":"tnx_id,id,txid,tx_id,operator_ref"}', 'active'),
+(NULL, 'myskywallet', 'MY SKY WALLET', 'https://www.myskywallet.com/apiservice.asmx/Recharge', 'MOCK_SKY_WALLET_TOKEN_12345', 'global_sky_admin', '{"request_method":"POST","request_format":"form","field_token":"apiToken","field_mobile":"mn","field_operator":"op","operator_value_type":"numeric","field_amount":"amt","field_refid":"reqid","field_extra":"{\\"field1\\":\\"\\",\\"field2\\":\\"\\"}","response_format":"xml","response_status_field":"status","response_success_values":"SUCCESS","response_failed_values":"FAILED,FREQUENT","response_txid_field":"field1"}', 'active'),
+(NULL, 'ambika', 'Ambika', 'https://ambikamultiservices.com/api/Recharge/DoRecharge', 'MOCK_API3_TOKEN_12345', 'global_api3_admin', '{"request_method":"GET","request_format":"form","field_token":"token","field_mobile":"mobile","field_operator":"operator","operator_value_type":"string","field_amount":"amount","field_refid":"refid","field_extra":"","response_format":"json","response_status_field":"status","response_success_values":"SUCCESS,SUCCESSFUL,SUCCESSFULL,SUCCESS1,1,TRUE,OK","response_failed_values":"FAILED,FAIL,FAILURE,ERROR,2,FALSE,0","response_txid_field":"operatorid,lapuid,txnid,txid"}', 'active')
+ON DUPLICATE KEY UPDATE api_display_name=VALUES(api_display_name), api_url=VALUES(api_url), api_token=VALUES(api_token), api_username=VALUES(api_username), extra_params=VALUES(extra_params);
+CREATE TABLE IF NOT EXISTS transaction_status_events (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    transaction_id INT NOT NULL,
+    old_status VARCHAR(20) NOT NULL,
+    new_status VARCHAR(20) NOT NULL,
+    changed_by VARCHAR(50) NOT NULL DEFAULT 'Admin',
+    remark VARCHAR(255) NULL,
+    callback_status VARCHAR(50) DEFAULT 'Not Sent',
+    callback_response TEXT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

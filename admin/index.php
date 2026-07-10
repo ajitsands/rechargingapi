@@ -176,11 +176,12 @@ if (Auth::isAdminLoggedIn()) {
                     throw new Exception("Vendor username '{$username}' is already taken.");
                 }
                 
+                $callbackUrl = trim($_POST['callback_url'] ?? '');
                 $stmt = $db->prepare("
-                    INSERT INTO vendors (username, password_hash, company_name, wallet_balance, api_token, status, package_id, logo)
-                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+                    INSERT INTO vendors (username, password_hash, company_name, wallet_balance, api_token, status, package_id, logo, callback_url)
+                    VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
                 ");
-                $stmt->execute([$username, $hash, $companyName, $initialBalance, $apiToken, $packageId, $logoRelativePath]);
+                $stmt->execute([$username, $hash, $companyName, $initialBalance, $apiToken, $packageId, $logoRelativePath, $callbackUrl]);
                 $newVendorId = $db->lastInsertId();
                 
                 // If initial balance provided, write credit logs
@@ -201,7 +202,7 @@ if (Auth::isAdminLoggedIn()) {
         }
     }
     
-    // ACTION: Fund Wallet (Credit/Debit)
+    // ACTION: Fund Wallet (Credit/Debit) — PRG pattern to prevent duplicate on refresh
     if ($action === 'fund_wallet') {
         $vendorId = (int)($_POST['vendor_id'] ?? 0);
         $amount = (float)($_POST['amount'] ?? 0);
@@ -209,17 +210,298 @@ if (Auth::isAdminLoggedIn()) {
         $remarks = trim($_POST['remarks'] ?? '');
         
         if ($vendorId <= 0 || $amount <= 0) {
-            $errorMsg = 'Please select a valid Vendor and enter a positive amount.';
+            $_SESSION['flash_error'] = 'Please select a valid Vendor and enter a positive amount.';
         } else {
             try {
                 $finalAmount = ($type === 'Credit') ? $amount : -$amount;
                 $desc = !empty($remarks) ? $remarks : ($type === 'Credit' ? "Balance manual credit by admin" : "Balance manual debit by admin");
                 
                 $newBal = Wallet::adjustBalance($vendorId, $finalAmount, $desc, $type);
-                $successMsg = "Wallet balance adjusted successfully! New balance: ₹" . number_format($newBal, 2);
+                $_SESSION['flash_success'] = "Wallet balance adjusted successfully! New balance: ₹" . number_format($newBal, 2);
             } catch (Exception $e) {
-                $errorMsg = $e->getMessage();
+                $_SESSION['flash_error'] = $e->getMessage();
             }
+        }
+        // POST → Redirect → GET: prevents re-submission on browser refresh
+        header("Location: index.php?view=dashboard");
+        exit;
+    }
+    
+    // ACTION: Get Vendor Wallet Ledger (AJAX JSON)
+    if ($action === 'get_ledger') {
+        header('Content-Type: application/json');
+        $vendorId = (int)($_GET['vendor_id'] ?? 0);
+        if ($vendorId <= 0) {
+            echo json_encode(['success' => false, 'error' => 'Invalid vendor ID']);
+            exit;
+        }
+        try {
+            $stmt = $db->prepare("
+                SELECT wl.*, t.recharge_number, p.name as product_name
+                FROM wallet_logs wl
+                LEFT JOIN transactions t ON wl.transaction_id = t.id
+                LEFT JOIN products p ON t.product_id = p.id
+                WHERE wl.vendor_id = ?
+                ORDER BY wl.id DESC
+            ");
+            $stmt->execute([$vendorId]);
+            $logs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            
+            foreach ($logs as &$log) {
+                $log['amount_formatted'] = number_format((float)$log['amount'], 4);
+                $log['balance_before_formatted'] = number_format((float)$log['balance_before'], 4);
+                $log['balance_after_formatted'] = number_format((float)$log['balance_after'], 4);
+                $log['date_formatted'] = date('Y-m-d H:i:s', strtotime($log['created_at']));
+            }
+            
+            echo json_encode(['success' => true, 'logs' => $logs]);
+        } catch (Exception $e) {
+            echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+        }
+        exit;
+    }
+
+    // ACTION: Get Transaction Status Change Logs and Details (AJAX JSON)
+    if ($action === 'admin_get_tx_history') {
+        header('Content-Type: application/json; charset=utf-8');
+        $txId = (int)($_GET['tx_id'] ?? 0);
+        if ($txId <= 0) {
+            echo json_encode(['success' => false, 'message' => 'Invalid Transaction ID']);
+            exit;
+        }
+        try {
+            // Fetch transaction
+            $txStmt = $db->prepare("SELECT system_txid, status FROM transactions WHERE id = ?");
+            $txStmt->execute([$txId]);
+            $tx = $txStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$tx) {
+                echo json_encode(['success' => false, 'message' => 'Transaction not found']);
+                exit;
+            }
+            
+            // Fetch status change events history
+            $histStmt = $db->prepare("
+                SELECT * FROM transaction_status_events 
+                WHERE transaction_id = ? 
+                ORDER BY id DESC
+            ");
+            $histStmt->execute([$txId]);
+            $history = $histStmt->fetchAll(PDO::FETCH_ASSOC);
+            
+            foreach ($history as &$h) {
+                $h['date_formatted'] = date('d M Y H:i:s', strtotime($h['created_at']));
+            }
+            
+            echo json_encode([
+                'success' => true,
+                'system_txid' => $tx['system_txid'],
+                'status' => $tx['status'],
+                'history' => $history,
+                'can_undo' => count($history) > 0
+            ]);
+            exit;
+        } catch (Exception $e) {
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            exit;
+        }
+    }
+
+    // ACTION: Admin Manually Change Transaction Status (AJAX JSON)
+    if ($action === 'admin_change_tx_status') {
+        header('Content-Type: application/json; charset=utf-8');
+        $txId = (int)($_POST['tx_id'] ?? 0);
+        $newStatusInput = trim($_POST['new_status'] ?? ''); // 'Success' or 'Failed'
+        
+        if ($txId <= 0 || !in_array($newStatusInput, ['Success', 'Failed'])) {
+            echo json_encode(['success' => false, 'message' => 'Invalid parameters']);
+            exit;
+        }
+        
+        try {
+            // Load CallbackSender
+            require_once dirname(__DIR__) . '/includes/callback_sender.php';
+            require_once dirname(__DIR__) . '/includes/wallet.php';
+            
+            // Fetch transaction details
+            $txStmt = $db->prepare("
+                SELECT t.*, p.name as product_name
+                FROM transactions t
+                JOIN products p ON t.product_id = p.id
+                WHERE t.id = ?
+            ");
+            $txStmt->execute([$txId]);
+            $tx = $txStmt->fetch(PDO::FETCH_ASSOC);
+            
+            if (!$tx) {
+                echo json_encode(['success' => false, 'message' => 'Transaction not found']);
+                exit;
+            }
+            
+            $oldStatus = $tx['status'];
+            $newStatusMapped = ($newStatusInput === 'Failed') ? 'Refunded' : 'Success';
+            
+            if ($oldStatus === $newStatusMapped) {
+                echo json_encode(['success' => false, 'message' => 'Transaction is already in ' . $newStatusMapped . ' state.']);
+                exit;
+            }
+            
+            // Step 1: Wallet adjustment (Wallet::adjustBalance manages its own transaction internally)
+            if ($newStatusMapped === 'Refunded') {
+                // Changing to Failed/Refunded -> Refund the vendor
+                Wallet::adjustBalance(
+                    $tx['vendor_id'], 
+                    $tx['deducted_amount'], 
+                    "Refund for manually failed transaction {$tx['system_txid']} ({$tx['product_name']})", 
+                    'Refund', 
+                    $txId
+                );
+            } elseif ($newStatusMapped === 'Success' && $oldStatus === 'Refunded') {
+                // Changing to Success from Refunded -> debit vendor again
+                Wallet::adjustBalance(
+                    $tx['vendor_id'], 
+                    -$tx['deducted_amount'], 
+                    "Debit for manually success-marked transaction {$tx['system_txid']} ({$tx['product_name']})", 
+                    'Debit', 
+                    $txId
+                );
+            }
+            
+            // Step 2: Update transaction status + log event in a single transaction
+            $db->beginTransaction();
+            
+            // Update transaction status
+            $updStmt = $db->prepare("UPDATE transactions SET status = ? WHERE id = ?");
+            $updStmt->execute([$newStatusMapped, $txId]);
+            
+            // Insert status change event log
+            $evtStmt = $db->prepare("
+                INSERT INTO transaction_status_events (transaction_id, old_status, new_status, changed_by, remark)
+                VALUES (?, ?, ?, 'Admin', ?)
+            ");
+            $evtStmt->execute([$txId, $oldStatus, $newStatusMapped, "Manually marked as " . $newStatusInput]);
+            $eventId = $db->lastInsertId();
+            
+            $db->commit();
+            
+            // Step 3: Dispatch JSON callback push (after DB is committed)
+            $callbackRes = CallbackSender::send($db, $txId, ($newStatusMapped === 'Refunded' ? 'FAILED' : 'SUCCESS'));
+            
+            // Save callback results
+            $updEvt = $db->prepare("UPDATE transaction_status_events SET callback_status = ?, callback_response = ? WHERE id = ?");
+            $updEvt->execute([$callbackRes['status'], $callbackRes['response'], $eventId]);
+            
+            echo json_encode(['success' => true, 'message' => 'Transaction marked as ' . $newStatusMapped . ' successfully. Callback: ' . $callbackRes['status']]);
+            exit;
+        } catch (Exception $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            exit;
+        }
+    }
+
+    // ACTION: Admin Undo Latest Transaction Status Change (AJAX JSON)
+    if ($action === 'admin_undo_tx_status') {
+        header('Content-Type: application/json; charset=utf-8');
+        $txId = (int)($_POST['tx_id'] ?? 0);
+        if ($txId <= 0) {
+            echo json_encode(['success' => false, 'message' => 'Invalid Transaction ID']);
+            exit;
+        }
+        
+        try {
+            require_once dirname(__DIR__) . '/includes/callback_sender.php';
+            require_once dirname(__DIR__) . '/includes/wallet.php';
+            
+            // Fetch transaction details
+            $txStmt = $db->prepare("
+                SELECT t.*, p.name as product_name
+                FROM transactions t
+                JOIN products p ON t.product_id = p.id
+                WHERE t.id = ?
+            ");
+            $txStmt->execute([$txId]);
+            $tx = $txStmt->fetch(PDO::FETCH_ASSOC);
+            
+            if (!$tx) {
+                echo json_encode(['success' => false, 'message' => 'Transaction not found']);
+                exit;
+            }
+            
+            // Find the latest status change event to revert
+            $evtCheck = $db->prepare("
+                SELECT * FROM transaction_status_events 
+                WHERE transaction_id = ? 
+                ORDER BY id DESC LIMIT 1
+            ");
+            $evtCheck->execute([$txId]);
+            $latestEvent = $evtCheck->fetch(PDO::FETCH_ASSOC);
+            
+            if (!$latestEvent) {
+                echo json_encode(['success' => false, 'message' => 'No status change history found to revert.']);
+                exit;
+            }
+            
+            $targetStatus = $latestEvent['old_status']; // Restore status before the change
+            $currentStatus = $tx['status'];
+            
+            if ($targetStatus === $currentStatus) {
+                echo json_encode(['success' => false, 'message' => 'Transaction is already in the target restored state.']);
+                exit;
+            }
+            
+            // Step 1: Wallet revert (Wallet::adjustBalance manages its own transaction internally)
+            if ($targetStatus === 'Refunded' || $targetStatus === 'Failed') {
+                // Restoring to Refunded -> Refund vendor (add balance) if not already refunded
+                if ($currentStatus !== 'Refunded') {
+                    Wallet::adjustBalance(
+                        $tx['vendor_id'], 
+                        $tx['deducted_amount'], 
+                        "Refund for status revert to Failed on transaction {$tx['system_txid']} ({$tx['product_name']})", 
+                        'Refund', 
+                        $txId
+                    );
+                }
+            } else {
+                // Restoring to Success or Pending -> Debit vendor (subtract balance) if currently Refunded
+                if ($currentStatus === 'Refunded') {
+                    Wallet::adjustBalance(
+                        $tx['vendor_id'], 
+                        -$tx['deducted_amount'], 
+                        "Debit for status revert to Success on transaction {$tx['system_txid']} ({$tx['product_name']})", 
+                        'Debit', 
+                        $txId
+                    );
+                }
+            }
+            
+            // Step 2: Revert transaction status + log undo event in a single transaction
+            $db->beginTransaction();
+            
+            $updStmt = $db->prepare("UPDATE transactions SET status = ? WHERE id = ?");
+            $updStmt->execute([$targetStatus, $txId]);
+            
+            $evtStmt = $db->prepare("
+                INSERT INTO transaction_status_events (transaction_id, old_status, new_status, changed_by, remark)
+                VALUES (?, ?, ?, 'Admin', ?)
+            ");
+            $evtStmt->execute([$txId, $currentStatus, $targetStatus, "Admin Undo Revert to " . $targetStatus]);
+            $eventId = $db->lastInsertId();
+            
+            $db->commit();
+            
+            // Step 3: Dispatch callback for restored status (after DB is committed)
+            $callbackRes = CallbackSender::send($db, $txId, ($targetStatus === 'Refunded' || $targetStatus === 'Failed' ? 'FAILED' : 'SUCCESS'));
+            
+            // Save callback results
+            $updEvt = $db->prepare("UPDATE transaction_status_events SET callback_status = ?, callback_response = ? WHERE id = ?");
+            $updEvt->execute([$callbackRes['status'], $callbackRes['response'], $eventId]);
+            
+            echo json_encode(['success' => true, 'message' => 'Transaction reverted back to ' . $targetStatus . '. Callback: ' . $callbackRes['status']]);
+            exit;
+        } catch (Exception $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            exit;
         }
     }
     
@@ -236,12 +518,13 @@ if (Auth::isAdminLoggedIn()) {
         }
     }
     
-    // ACTION: Update Product Commissions
+    // ACTION: Update Product Commissions (including Extra Params JSON)
     if ($action === 'update_commission') {
         $productId = (int)($_POST['product_id'] ?? 0);
         $gettingComm = (float)($_POST['getting_commission'] ?? 0);
         $sellingComm = (float)($_POST['selling_commission'] ?? 0);
         $companyId = (int)($_POST['company_id'] ?? 1);
+        $apiProvider = trim($_POST['api_provider'] ?? 'mrobotics');
         
         if ($productId > 0) {
             if ($gettingComm < 0 || $sellingComm < 0) {
@@ -249,11 +532,11 @@ if (Auth::isAdminLoggedIn()) {
             } else {
                 $stmt = $db->prepare("
                     UPDATE products 
-                    SET getting_commission = ?, selling_commission = ?, company_id = ? 
+                    SET getting_commission = ?, selling_commission = ?, company_id = ?, api_provider = ?
                     WHERE id = ?
                 ");
-                $stmt->execute([$gettingComm, $sellingComm, $companyId, $productId]);
-                $successMsg = "Rates and Upstream Company ID mappings updated successfully!";
+                $stmt->execute([$gettingComm, $sellingComm, $companyId, $apiProvider, $productId]);
+                $successMsg = "Rates, Upstream Company ID, and API Provider updated successfully!";
             }
         }
     }
@@ -266,9 +549,12 @@ if (Auth::isAdminLoggedIn()) {
         $gettingComm = (float)($_POST['getting_commission'] ?? 0);
         $sellingComm = (float)($_POST['selling_commission'] ?? 0);
         $companyId = (int)($_POST['company_id'] ?? 1);
+        $apiProvider = trim($_POST['api_provider'] ?? 'mrobotics');
         
         if (empty($name) || empty($code) || $categoryId <= 0) {
-            $errorMsg = 'Product Name, Unique Code, and Category are required.';
+            if (empty($errorMsg)) {
+                $errorMsg = 'Product Name, Unique Code, and Category are required.';
+            }
         } else {
             try {
                 // Check uniqueness of product code
@@ -279,10 +565,10 @@ if (Auth::isAdminLoggedIn()) {
                 }
                 
                 $stmt = $db->prepare("
-                    INSERT INTO products (category_id, name, code, getting_commission, selling_commission, company_id, status)
-                    VALUES (?, ?, ?, ?, ?, ?, 'active')
+                    INSERT INTO products (category_id, name, code, getting_commission, selling_commission, company_id, api_provider, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
                 ");
-                $stmt->execute([$categoryId, $name, $code, $gettingComm, $sellingComm, $companyId]);
+                $stmt->execute([$categoryId, $name, $code, $gettingComm, $sellingComm, $companyId, $apiProvider]);
                 $successMsg = "New operator '{$name}' onboarded successfully!";
             } catch (Exception $e) {
                 $errorMsg = $e->getMessage();
@@ -303,13 +589,71 @@ if (Auth::isAdminLoggedIn()) {
         }
     }
     
-    // ACTION: Update Global / Vendor specific API settings
+    // ACTION: Update Product Provider-Specific Codes
+    if ($action === 'update_provider_codes') {
+        $productId = (int)($_POST['product_id'] ?? 0);
+        $providerCodes = $_POST['provider_codes'] ?? []; // Map of api_provider => operator code
+        
+        if ($productId > 0) {
+            // Filter empty keys or values
+            $cleanMap = [];
+            foreach ($providerCodes as $prov => $codeVal) {
+                $codeVal = trim($codeVal);
+                if ($codeVal !== '') {
+                    $cleanMap[$prov] = $codeVal;
+                }
+            }
+            
+            $jsonStr = !empty($cleanMap) ? json_encode($cleanMap) : null;
+            
+            try {
+                $stmt = $db->prepare("UPDATE products SET provider_codes = ? WHERE id = ?");
+                $stmt->execute([$jsonStr, $productId]);
+                
+                // Set the default company_id to the currently selected API provider's code if it exists (for backward compatibility)
+                $prodDetail = $db->prepare("SELECT api_provider FROM products WHERE id = ?");
+                $prodDetail->execute([$productId]);
+                $activeProvider = $prodDetail->fetchColumn();
+                if ($activeProvider && isset($cleanMap[$activeProvider]) && is_numeric($cleanMap[$activeProvider])) {
+                    $updCompany = $db->prepare("UPDATE products SET company_id = ? WHERE id = ?");
+                    $updCompany->execute([(int)$cleanMap[$activeProvider], $productId]);
+                }
+                
+                $successMsg = "Operator mapping codes updated successfully!";
+            } catch (Exception $e) {
+                $errorMsg = "Failed to update operator codes: " . $e->getMessage();
+            }
+        }
+    }
+    
+    // ACTION: Update Global / Vendor specific API settings (including full parameter config)
     if ($action === 'update_api_settings') {
-        $settingId = (int)($_POST['setting_id'] ?? 0);
-        $vendorId = $_POST['vendor_id'] === 'NULL' ? null : (int)$_POST['vendor_id'];
-        $apiUrl = trim($_POST['api_url'] ?? '');
-        $apiToken = trim($_POST['api_token'] ?? '');
-        $apiUsername = trim($_POST['api_username'] ?? '');
+        $settingId    = (int)($_POST['setting_id'] ?? 0);
+        $vendorId     = (isset($_POST['vendor_id']) && $_POST['vendor_id'] === 'NULL') ? null : (int)($_POST['vendor_id'] ?? 0);
+        $apiUrl       = trim($_POST['api_url'] ?? '');
+        $apiToken     = trim($_POST['api_token'] ?? '');
+        $apiUsername  = trim($_POST['api_username'] ?? '');
+        $apiProvider  = strtolower(preg_replace('/[^a-zA-Z0-9_]/', '_', trim($_POST['api_provider'] ?? 'custom')));
+        $apiDisplayName = trim($_POST['api_display_name'] ?? '') ?: $apiProvider;
+        
+        // Build extra_params JSON from form fields
+        $extraParams = [
+            'request_method'          => strtoupper(trim($_POST['request_method'] ?? 'POST')),
+            'request_format'          => trim($_POST['request_format'] ?? 'form'),
+            'field_token'             => trim($_POST['field_token'] ?? 'api_token'),
+            'field_mobile'            => trim($_POST['field_mobile'] ?? 'mobile_no'),
+            'field_operator'          => trim($_POST['field_operator'] ?? 'company_id'),
+            'operator_value_type'     => trim($_POST['operator_value_type'] ?? 'numeric'),
+            'field_amount'            => trim($_POST['field_amount'] ?? 'amount'),
+            'field_refid'             => trim($_POST['field_refid'] ?? 'order_id'),
+            'field_extra'             => trim($_POST['field_extra'] ?? ''),
+            'response_format'         => trim($_POST['response_format'] ?? 'json'),
+            'response_status_field'   => trim($_POST['response_status_field'] ?? 'status'),
+            'response_success_values' => trim($_POST['response_success_values'] ?? 'success,SUCCESS'),
+            'response_failed_values'  => trim($_POST['response_failed_values'] ?? 'failure,failed,FAILED'),
+            'response_txid_field'     => trim($_POST['response_txid_field'] ?? 'tnx_id'),
+        ];
+        $extraParamsJson = json_encode($extraParams);
         
         if (empty($apiUrl) || empty($apiToken)) {
             $errorMsg = 'API Endpoint URL and Auth Token are required.';
@@ -318,19 +662,41 @@ if (Auth::isAdminLoggedIn()) {
                 if ($settingId > 0) {
                     $stmt = $db->prepare("
                         UPDATE api_settings 
-                        SET api_url = ?, api_token = ?, api_username = ? 
+                        SET api_url = ?, api_token = ?, api_username = ?, api_provider = ?,
+                            api_display_name = ?, extra_params = ?
                         WHERE id = ?
                     ");
-                    $stmt->execute([$apiUrl, $apiToken, $apiUsername, $settingId]);
+                    $stmt->execute([$apiUrl, $apiToken, $apiUsername, $apiProvider, $apiDisplayName, $extraParamsJson, $settingId]);
                 } else {
-                    $stmt = $db->prepare("
-                        INSERT INTO api_settings (vendor_id, api_url, api_token, api_username) 
-                        VALUES (?, ?, ?, ?)
-                        ON DUPLICATE KEY UPDATE api_url = VALUES(api_url), api_token = VALUES(api_token), api_username = VALUES(api_username)
-                    ");
-                    $stmt->execute([$vendorId, $apiUrl, $apiToken, $apiUsername]);
+                    $existId = null;
+                    if ($vendorId === null || $vendorId === 0) {
+                        $vendorId = null;
+                        $checkStmt = $db->prepare("SELECT id FROM api_settings WHERE vendor_id IS NULL AND api_provider = ?");
+                        $checkStmt->execute([$apiProvider]);
+                        $existId = $checkStmt->fetchColumn();
+                    } else {
+                        $checkStmt = $db->prepare("SELECT id FROM api_settings WHERE vendor_id = ? AND api_provider = ?");
+                        $checkStmt->execute([$vendorId, $apiProvider]);
+                        $existId = $checkStmt->fetchColumn();
+                    }
+                    
+                    if ($existId) {
+                        $stmt = $db->prepare("
+                            UPDATE api_settings 
+                            SET api_url = ?, api_token = ?, api_username = ?, api_provider = ?,
+                                api_display_name = ?, extra_params = ?
+                            WHERE id = ?
+                        ");
+                        $stmt->execute([$apiUrl, $apiToken, $apiUsername, $apiProvider, $apiDisplayName, $extraParamsJson, $existId]);
+                    } else {
+                        $stmt = $db->prepare("
+                            INSERT INTO api_settings (vendor_id, api_url, api_token, api_username, api_provider, api_display_name, extra_params) 
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ");
+                        $stmt->execute([$vendorId, $apiUrl, $apiToken, $apiUsername, $apiProvider, $apiDisplayName, $extraParamsJson]);
+                    }
                 }
-                $successMsg = "Integration API credentials saved successfully!";
+                $successMsg = "API Integration saved successfully!";
             } catch (Exception $e) {
                 $errorMsg = $e->getMessage();
             }
@@ -348,6 +714,67 @@ if (Auth::isAdminLoggedIn()) {
             } catch (Exception $e) {
                 $errorMsg = "Failed to delete routing rule: " . $e->getMessage();
             }
+        }
+    }
+
+    // ACTION: Install Default API Integration Template
+    if ($action === 'install_api_template') {
+        $slug = trim($_POST['provider_slug'] ?? '');
+        $apiTemplates = [
+            'mrobotics' => [
+                'api_provider'     => 'mrobotics',
+                'api_display_name' => 'MRobotics',
+                'api_url'          => 'https://mrobotics.in/api/v1/recharge',
+                'api_token'        => 'GLOBAL_MOCK_TOKEN_12345',
+                'api_username'     => 'global_admin',
+                'extra_params'     => '{"request_method":"POST","request_format":"form","field_token":"api_token","field_mobile":"mobile_no","field_operator":"company_id","operator_value_type":"numeric","field_amount":"amount","field_refid":"order_id","field_extra":"{\\"is_stv\\":\\"false\\"}","response_format":"json","response_status_field":"status","response_success_values":"success,completed,successfull","response_failed_values":"failed,failure,fail,error","response_txid_field":"tnx_id,id,txid,tx_id,operator_ref"}'
+            ],
+            'myskywallet' => [
+                'api_provider'     => 'myskywallet',
+                'api_display_name' => 'MY SKY WALLET',
+                'api_url'          => 'https://www.myskywallet.com/apiservice.asmx/Recharge',
+                'api_token'        => 'MOCK_SKY_WALLET_TOKEN_12345',
+                'api_username'     => 'global_sky_admin',
+                'extra_params'     => '{"request_method":"POST","request_format":"form","field_token":"apiToken","field_mobile":"mn","field_operator":"op","operator_value_type":"numeric","field_amount":"amt","field_refid":"reqid","field_extra":"{\\"field1\\":\\"\\",\\"field2\\":\\"\\"}","response_format":"xml","response_status_field":"status","response_success_values":"SUCCESS","response_failed_values":"FAILED,FREQUENT","response_txid_field":"field1"}'
+            ],
+            'ambika' => [
+                'api_provider'     => 'ambika',
+                'api_display_name' => 'Ambika',
+                'api_url'          => 'https://ambikamultiservices.com/api/Recharge/DoRecharge',
+                'api_token'        => 'MOCK_API3_TOKEN_12345',
+                'api_username'     => 'global_api3_admin',
+                'extra_params'     => '{"request_method":"GET","request_format":"form","field_token":"token","field_mobile":"mobile","field_operator":"operator","operator_value_type":"string","field_amount":"amount","field_refid":"refid","field_extra":"","response_format":"json","response_status_field":"status","response_success_values":"SUCCESS,SUCCESSFUL,SUCCESSFULL,SUCCESS1,1,TRUE,OK","response_failed_values":"FAILED,FAIL,FAILURE,ERROR,2,FALSE,0","response_txid_field":"operatorid,lapuid,txnid,txid"}'
+            ]
+        ];
+
+        if (array_key_exists($slug, $apiTemplates)) {
+            try {
+                // Ensure unique vendor_id (NULL) + api_provider constraint
+                $checkStmt = $db->prepare("SELECT COUNT(*) FROM api_settings WHERE vendor_id IS NULL AND api_provider = ?");
+                $checkStmt->execute([$slug]);
+                if ($checkStmt->fetchColumn() == 0) {
+                    $tmpl = $apiTemplates[$slug];
+                    $stmt = $db->prepare("
+                        INSERT INTO api_settings (vendor_id, api_provider, api_display_name, api_url, api_token, api_username, extra_params, status)
+                        VALUES (NULL, ?, ?, ?, ?, ?, ?, 'active')
+                    ");
+                    $stmt->execute([
+                        $tmpl['api_provider'],
+                        $tmpl['api_display_name'],
+                        $tmpl['api_url'],
+                        $tmpl['api_token'],
+                        $tmpl['api_username'],
+                        $tmpl['extra_params']
+                    ]);
+                    $successMsg = "Template '{$tmpl['api_display_name']}' installed successfully!";
+                } else {
+                    $errorMsg = "API provider '{$slug}' is already installed.";
+                }
+            } catch (Exception $e) {
+                $errorMsg = "Failed to install template: " . $e->getMessage();
+            }
+        } else {
+            $errorMsg = "Invalid API template requested.";
         }
     }
 
@@ -529,6 +956,7 @@ if (Auth::isAdminLoggedIn()) {
         $companyName = trim($_POST['company_name'] ?? '');
         $username = trim($_POST['username'] ?? '');
         $password = trim($_POST['password'] ?? '');
+        $callbackUrl = trim($_POST['callback_url'] ?? '');
         
         if ($vendorId <= 0 || empty($companyName) || empty($username)) {
             $errorMsg = 'Vendor ID, Company Name, and Username are required.';
@@ -564,11 +992,11 @@ if (Auth::isAdminLoggedIn()) {
                             
                             if (!empty($password)) {
                                 $passHash = password_hash($password, PASSWORD_DEFAULT);
-                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, password_hash = ? WHERE id = ?");
-                                $stmt->execute([$companyName, $username, $logoRelativePath, $passHash, $vendorId]);
+                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, password_hash = ?, callback_url = ? WHERE id = ?");
+                                $stmt->execute([$companyName, $username, $logoRelativePath, $passHash, $callbackUrl, $vendorId]);
                             } else {
-                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ? WHERE id = ?");
-                                $stmt->execute([$companyName, $username, $logoRelativePath, $vendorId]);
+                                $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, logo = ?, callback_url = ? WHERE id = ?");
+                                $stmt->execute([$companyName, $username, $logoRelativePath, $callbackUrl, $vendorId]);
                             }
                         } else {
                             throw new Exception("Failed to move uploaded vendor logo.");
@@ -579,11 +1007,11 @@ if (Auth::isAdminLoggedIn()) {
                 } else {
                     if (!empty($password)) {
                         $passHash = password_hash($password, PASSWORD_DEFAULT);
-                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, password_hash = ? WHERE id = ?");
-                        $stmt->execute([$companyName, $username, $passHash, $vendorId]);
+                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, password_hash = ?, callback_url = ? WHERE id = ?");
+                        $stmt->execute([$companyName, $username, $passHash, $callbackUrl, $vendorId]);
                     } else {
-                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ? WHERE id = ?");
-                        $stmt->execute([$companyName, $username, $vendorId]);
+                        $stmt = $db->prepare("UPDATE vendors SET company_name = ?, username = ?, callback_url = ? WHERE id = ?");
+                        $stmt->execute([$companyName, $username, $callbackUrl, $vendorId]);
                     }
                 }
                 
@@ -683,6 +1111,16 @@ if (Auth::isAdminLoggedIn()) {
     }
 }
 
+// --- READ FLASH MESSAGES (PRG pattern) ---
+if (isset($_SESSION['flash_success'])) {
+    $successMsg = $_SESSION['flash_success'];
+    unset($_SESSION['flash_success']);
+}
+if (isset($_SESSION['flash_error'])) {
+    $errorMsg = $_SESSION['flash_error'];
+    unset($_SESSION['flash_error']);
+}
+
 // --- DATA PROCESSING FOR VIEWS ---
 if (Auth::isAdminLoggedIn()) {
     
@@ -730,12 +1168,19 @@ if (Auth::isAdminLoggedIn()) {
 
         // Fetch all categories for onboarding
         $allCategories = $db->query("SELECT * FROM categories ORDER BY name ASC")->fetchAll();
+        
+        // Fetch all global API providers for dropdowns
+        $allApiProviders = $db->query("SELECT id, api_provider, api_display_name FROM api_settings WHERE vendor_id IS NULL AND status = 'active' ORDER BY id ASC")->fetchAll();
     }
     
     if ($view === 'transactions') {
         // Fetch all vendors for the filter dropdown
         $auditVendorStmt = $db->query("SELECT id, company_name FROM vendors ORDER BY company_name ASC");
         $auditVendors = $auditVendorStmt->fetchAll();
+        
+        // Fetch all global API providers for the filter dropdown
+        $auditApiStmt = $db->query("SELECT DISTINCT api_provider, COALESCE(api_display_name, UPPER(api_provider)) as api_name FROM api_settings WHERE vendor_id IS NULL ORDER BY api_name ASC");
+        $auditApis = $auditApiStmt->fetchAll();
 
         // Get date filters, defaulting to today's date
         $startDate = $_GET['start_date'] ?? date('Y-m-d');
@@ -743,10 +1188,12 @@ if (Auth::isAdminLoggedIn()) {
 
         // Fetch all transactions with vendor names (expanded for DataTable, filtered by date range)
         $txListStmt = $db->prepare("
-            SELECT t.*, v.company_name, v.id as vendor_id_fk, p.name as product_name
+            SELECT t.*, v.company_name, v.id as vendor_id_fk, p.name as product_name,
+                   COALESCE(ap.api_display_name, UPPER(t.api_provider), 'N/A') as api_name
             FROM transactions t
             JOIN vendors v ON t.vendor_id = v.id
             JOIN products p ON t.product_id = p.id
+            LEFT JOIN api_settings ap ON t.api_provider = ap.api_provider AND ap.vendor_id IS NULL
             WHERE DATE(t.created_at) BETWEEN ? AND ?
             ORDER BY t.id DESC
         ");
@@ -755,20 +1202,17 @@ if (Auth::isAdminLoggedIn()) {
     }
     
     if ($view === 'settings') {
-        // Fetch Global configurations
-        $globStmt = $db->query("SELECT * FROM api_settings WHERE vendor_id IS NULL");
-        $globalSettings = $globStmt->fetch() ?: [
-            'id' => 0,
-            'api_url' => 'https://mrobotics.in/api/v1/recharge',
-            'api_token' => 'GLOBAL_MOCK_TOKEN_12345',
-            'api_username' => 'global_admin'
-        ];
+        // Fetch ALL global API providers dynamically (no longer hardcoded to 3)
+        $globStmt = $db->query("SELECT * FROM api_settings WHERE vendor_id IS NULL ORDER BY id ASC");
+        $globalApiProviders = $globStmt->fetchAll();
+        
+        $installedProviders = array_column($globalApiProviders, 'api_provider');
         
         // Fetch all active vendors for settings assignment
         $vList = $db->query("SELECT id, company_name FROM vendors WHERE status = 'active' ORDER BY company_name ASC");
         $activeVendorsList = $vList->fetchAll();
         
-        // Fetch custom api credentials overrides
+        // Fetch vendor-specific custom overrides
         $overridesStmt = $db->query("
             SELECT a.*, v.company_name 
             FROM api_settings a
@@ -1198,7 +1642,10 @@ if (Auth::isAdminLoggedIn()) {
                                                     <?php echo htmlspecialchars($v['company_name']); ?>
                                                 </td>
                                                 <td><code><?php echo htmlspecialchars($v['username']); ?></code></td>
-                                                <td style="font-size: 1.05rem; font-weight: 800; color: var(--accent-cyan);">₹<?php echo number_format($v['wallet_balance'], 2); ?></td>
+                                                <td style="font-size: 1.05rem; font-weight: 800; color: var(--accent-cyan); cursor: pointer;" onclick="openLedgerModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>')" title="Click to view wallet ledger log">
+                                                    ₹<?php echo number_format($v['wallet_balance'], 2); ?>
+                                                    <span style="font-size: 0.85rem; vertical-align: middle; opacity: 0.65; margin-left: 0.25rem;">📑</span>
+                                                </td>
                                                 <td style="font-weight: 600; color: var(--accent-pink);">
                                                     <?php echo $v['package_name'] ? htmlspecialchars($v['package_name']) : '<span style="color:var(--text-muted); font-weight:500;">Default (Product Rates)</span>'; ?>
                                                 </td>
@@ -1215,9 +1662,10 @@ if (Auth::isAdminLoggedIn()) {
                                                 </td>
                                                 <td>
                                                     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                                                        <button class="btn btn-primary" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan)); border:none;" onclick="openLedgerModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>')">Ledger</button>
                                                         <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;" onclick="openFundModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars($v['company_name']); ?>')">Fund Wallet</button>
                                                         <button class="btn btn-primary" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)); border:none;" onclick="openPackageModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars($v['company_name']); ?>', '<?php echo $v['package_id'] ?? ''; ?>')">Set Package</button>
-                                                        <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: #8b5cf6; border: none;" onclick="openEditVendorModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>', '<?php echo htmlspecialchars(addslashes($v['username'])); ?>')">Edit Profile</button>
+                                                        <button class="btn btn-cyan" style="padding: 0.35rem 0.75rem; font-size: 0.75rem; background: #8b5cf6; border: none;" onclick="openEditVendorModal(<?php echo $v['id']; ?>, '<?php echo htmlspecialchars(addslashes($v['company_name'])); ?>', '<?php echo htmlspecialchars(addslashes($v['username'])); ?>', '<?php echo htmlspecialchars(addslashes($v['callback_url'] ?? '')); ?>')">Edit Profile</button>
                                                         <a href="index.php?action=toggle_vendor&vendor_id=<?php echo $v['id']; ?>&current=<?php echo $v['status']; ?>" class="btn <?php echo $v['status'] === 'active' ? 'btn-danger' : 'btn-primary'; ?>" style="padding: 0.35rem 0.75rem; font-size: 0.75rem;">
                                                             <?php echo $v['status'] === 'active' ? 'Disable' : 'Enable'; ?>
                                                         </a>
@@ -1269,6 +1717,132 @@ if (Auth::isAdminLoggedIn()) {
                                 <button type="submit" class="btn btn-cyan">Execute Wallet Change</button>
                             </div>
                         </form>
+                    </div>
+                </div>
+                
+                <!-- WALLET LEDGER MODAL -->
+                <div class="modal-overlay" id="ledger-modal">
+                    <style>
+                    @keyframes ledger-spin {
+                        0% { transform: rotate(0deg); }
+                        100% { transform: rotate(360deg); }
+                    }
+                    .ledger-loader {
+                        display: inline-block;
+                        width: 1.5rem;
+                        height: 1.5rem;
+                        border: 2px solid rgba(255, 255, 255, 0.15);
+                        border-radius: 50%;
+                        border-top-color: var(--accent-cyan);
+                        animation: ledger-spin 0.8s linear infinite;
+                        margin-right: 0.5rem;
+                        vertical-align: middle;
+                    }
+                    #ledger-modal .modal-content {
+                        background: rgba(24, 31, 56, 0.98) !important;
+                        border: 1px solid rgba(255, 255, 255, 0.15) !important;
+                    }
+                    html.light-theme #ledger-modal .modal-content {
+                        background: rgba(255, 255, 255, 0.98) !important;
+                        border: 1px solid rgba(0, 0, 0, 0.12) !important;
+                    }
+                    #ledger-table th {
+                        color: var(--text-primary) !important;
+                    }
+                    /* Styling DataTables search/info elements to match glass/neon theme */
+                    #ledger-modal .dataTables_info,
+                    #ledger-modal .dataTables_paginate {
+                        color: var(--text-secondary) !important;
+                        font-size: 0.85rem;
+                        margin-top: 0.75rem;
+                    }
+                    #ledger-modal .paginate_button {
+                        color: var(--text-primary) !important;
+                        border: 1px solid var(--border-color) !important;
+                        background: rgba(255, 255, 255, 0.03) !important;
+                        border-radius: 6px !important;
+                    }
+                    #ledger-modal .paginate_button.current {
+                        color: #ffffff !important;
+                        background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan)) !important;
+                        border-color: transparent !important;
+                    }
+                    #ledger-modal .paginate_button:hover {
+                        background: var(--bg-card-hover) !important;
+                        color: #ffffff !important;
+                    }
+                    </style>
+                    <div class="modal-content" style="max-width: 1200px; width: 95%; height: 85vh; display: flex; flex-direction: column; padding: 1.75rem;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
+                            <h3 class="modal-title" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;" id="ledger-title">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width: 20px;">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                                </svg>
+                                Wallet Ledger
+                            </h3>
+                            <button onclick="closeLedgerModal()" style="background: none; border: none; color: var(--text-secondary); font-size: 1.5rem; cursor: pointer; line-height: 1; transition: var(--transition-smooth);" onmouseover="this.style.color='#ffffff'" onmouseout="this.style.color='var(--text-secondary)'">&times;</button>
+                        </div>
+                        
+                        <!-- Quick Stats Summary Cards -->
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+                            <div style="background: rgba(16, 185, 129, 0.06); border: 1px solid rgba(16, 185, 129, 0.15); border-radius: 12px; padding: 0.75rem; text-align: center;">
+                                <div style="color: var(--color-success); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Total Credits</div>
+                                <div id="ledger-stat-credits" style="color: var(--text-primary); font-size: 1.25rem; font-weight: 800; margin-top: 0.25rem;">₹0.00</div>
+                            </div>
+                            <div style="background: rgba(244, 63, 94, 0.06); border: 1px solid rgba(244, 63, 94, 0.15); border-radius: 12px; padding: 0.75rem; text-align: center;">
+                                <div style="color: var(--color-failed); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Total Debits</div>
+                                <div id="ledger-stat-debits" style="color: var(--text-primary); font-size: 1.25rem; font-weight: 800; margin-top: 0.25rem;">₹0.00</div>
+                            </div>
+                            <div style="background: rgba(245, 158, 11, 0.06); border: 1px solid rgba(245, 158, 11, 0.15); border-radius: 12px; padding: 0.75rem; text-align: center;">
+                                <div style="color: var(--color-pending); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;">Total Refunds</div>
+                                <div id="ledger-stat-refunds" style="color: var(--text-primary); font-size: 1.25rem; font-weight: 800; margin-top: 0.25rem;">₹0.00</div>
+                            </div>
+                        </div>
+
+                        <!-- Filter bar -->
+                        <div style="display: flex; gap: 1rem; align-items: center; margin-bottom: 1.25rem; flex-wrap: wrap;">
+                            <div style="flex: 1; min-width: 200px; display: flex; align-items: center; background: rgba(0,0,0,0.2); border: 1px solid var(--border-color); border-radius: 10px; padding: 0 0.75rem; height: 38px;">
+                                <span style="color: var(--text-muted); margin-right: 0.5rem; font-size: 0.9rem;">🔍</span>
+                                <input type="text" id="ledger-search" placeholder="Search description, number or TxID..." oninput="filterLedgerData()" style="background: none; border: none; color: var(--text-primary); padding: 0.5rem 0; width: 100%; outline: none; font-size: 0.85rem;">
+                            </div>
+                            <div style="display: flex; align-items: center; gap: 0.5rem;">
+                                <span style="font-size: 0.85rem; color: var(--text-secondary); font-weight: 500;">Type:</span>
+                                <select id="ledger-filter-type" onchange="filterLedgerData()" class="form-control" style="width: 140px; padding: 0.35rem 0.5rem; font-size: 0.85rem; border-radius: 10px; height: 38px;">
+                                    <option value="ALL">All Types</option>
+                                    <option value="Credit" selected>Credits</option>
+                                    <option value="Debit">Debits</option>
+                                    <option value="Refund">Refunds</option>
+                                </select>
+                            </div>
+                            <button onclick="fetchLedgerData(currentLedgerVendorId)" class="btn btn-cyan" style="padding: 0 1rem; font-size: 0.8rem; height: 38px; display: flex; align-items: center; gap: 0.35rem;">
+                                🔄 Refresh
+                            </button>
+                        </div>
+                        
+                        <!-- Table container -->
+                        <div style="flex: 1; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 12px; background: rgba(255, 255, 255, 0.04); padding: 0.5rem;">
+                            <table class="custom-table" id="ledger-table" style="margin: 0; min-width: 800px; border: none;">
+                                <thead style="position: sticky; top: 0; background: var(--bg-sidebar); z-index: 1; box-shadow: 0 1px 0 var(--border-color);">
+                                    <tr>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Date / Time</th>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Type</th>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Description</th>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">Before (₹)</th>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">Amount (₹)</th>
+                                        <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">After (₹)</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ledger-table-body">
+                                    <tr>
+                                        <td colspan="6" style="text-align: center; padding: 4rem; color: var(--text-muted);">Loading ledger transactions...</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        
+                        <div class="modal-footer" style="margin-top: 1.25rem; padding-top: 0.75rem; border-top: 1px solid var(--border-color);">
+                            <button type="button" class="btn" onclick="closeLedgerModal()" style="padding: 0.5rem 1.5rem; font-weight: 600;">Close Ledger</button>
+                        </div>
                     </div>
                 </div>
                 
@@ -1361,6 +1935,12 @@ if (Auth::isAdminLoggedIn()) {
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label">Vendor Callback URL</label>
+                                <input type="url" name="callback_url" id="edit-vendor-callback-url" class="form-control" placeholder="e.g. https://yourdomain.com/callback">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Callback URL to receive JSON updates on transaction changes.</span>
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">Update Logo (Image)</label>
                                 <input type="file" name="vendor_logo" class="form-control" accept="image/*">
                                 <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Upload a new logo to overwrite the current vendor logo.</span>
@@ -1423,6 +2003,12 @@ if (Auth::isAdminLoggedIn()) {
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label">Vendor Callback URL</label>
+                                <input type="url" name="callback_url" class="form-control" placeholder="e.g. https://yourdomain.com/callback">
+                                <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Callback URL to receive JSON updates on transaction changes.</span>
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">Vendor Logo (Image)</label>
                                 <input type="file" name="vendor_logo" class="form-control" accept="image/*">
                                 <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Upload the logo for this vendor.</span>
@@ -1454,10 +2040,11 @@ if (Auth::isAdminLoggedIn()) {
                     document.getElementById('package-modal').classList.remove('active');
                 }
 
-                function openEditVendorModal(id, companyName, username) {
+                function openEditVendorModal(id, companyName, username, callbackUrl) {
                     document.getElementById('edit-vendor-id').value = id;
                     document.getElementById('edit-vendor-company-name').value = companyName;
                     document.getElementById('edit-vendor-username').value = username;
+                    document.getElementById('edit-vendor-callback-url').value = callbackUrl;
                     document.getElementById('edit-vendor-modal').classList.add('active');
                 }
                 function closeEditVendorModal() {
@@ -1537,6 +2124,202 @@ if (Auth::isAdminLoggedIn()) {
                     });
                 }
 
+                let currentLedgerVendorId = null;
+                let ledgerLogsData = [];
+
+                function openLedgerModal(vendorId, vendorName) {
+                    currentLedgerVendorId = vendorId;
+                    document.getElementById('ledger-title').innerHTML = `
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width: 20px; height: 20px; display: inline-block; vertical-align: middle;">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                        </svg>
+                        Wallet Ledger: <span style="color: var(--accent-cyan); font-weight: 800;">${vendorName}</span>
+                    `;
+                    document.getElementById('ledger-search').value = '';
+                    document.getElementById('ledger-filter-type').value = 'Credit';
+                    
+                    if ($.fn.DataTable.isDataTable('#ledger-table')) {
+                        $('#ledger-table').DataTable().destroy();
+                    }
+                    
+                    const tbody = document.getElementById('ledger-table-body');
+                    tbody.innerHTML = `
+                        <tr>
+                            <td colspan="6" style="text-align: center; padding: 4rem; color: var(--text-muted);">
+                                <div class="ledger-loader"></div>
+                                Loading transaction ledger logs...
+                            </td>
+                        </tr>
+                    `;
+                    
+                    document.getElementById('ledger-stat-credits').innerText = '₹0.00';
+                    document.getElementById('ledger-stat-debits').innerText = '₹0.00';
+                    document.getElementById('ledger-stat-refunds').innerText = '₹0.00';
+                    
+                    document.getElementById('ledger-modal').classList.add('active');
+                    
+                    fetchLedgerData(vendorId);
+                }
+
+                function closeLedgerModal() {
+                    document.getElementById('ledger-modal').classList.remove('active');
+                }
+
+                function fetchLedgerData(vendorId) {
+                    fetch('index.php?action=get_ledger&vendor_id=' + vendorId)
+                        .then(response => response.json())
+                        .then(data => {
+                            if (data.success) {
+                                ledgerLogsData = data.logs || [];
+                                filterLedgerData();
+                            } else {
+                                if ($.fn.DataTable.isDataTable('#ledger-table')) {
+                                    $('#ledger-table').DataTable().destroy();
+                                }
+                                document.getElementById('ledger-table-body').innerHTML = `
+                                    <tr>
+                                        <td colspan="6" style="text-align: center; padding: 3rem; color: var(--color-failed); font-weight: 600;">
+                                            Failed to load ledger: ${data.error || 'Unknown error'}
+                                        </td>
+                                    </tr>
+                                `;
+                            }
+                        })
+                        .catch(error => {
+                            console.error('Error fetching ledger logs:', error);
+                            if ($.fn.DataTable.isDataTable('#ledger-table')) {
+                                $('#ledger-table').DataTable().destroy();
+                            }
+                            document.getElementById('ledger-table-body').innerHTML = `
+                                <tr>
+                                    <td colspan="6" style="text-align: center; padding: 3rem; color: var(--color-failed); font-weight: 600;">
+                                        An error occurred while loading transaction logs.
+                                    </td>
+                                </tr>
+                            `;
+                        });
+                }
+
+                function filterLedgerData() {
+                    const searchTerm = document.getElementById('ledger-search').value.toLowerCase();
+                    const filterType = document.getElementById('ledger-filter-type').value;
+                    
+                    const filtered = ledgerLogsData.filter(log => {
+                        const description = log.description ? log.description.toLowerCase() : '';
+                        const rechargeNumber = log.recharge_number ? log.recharge_number.toLowerCase() : '';
+                        const productName = log.product_name ? log.product_name.toLowerCase() : '';
+                        const logType = log.type ? log.type.toLowerCase() : '';
+                        const idStr = log.id ? log.id.toString() : '';
+                        
+                        const matchesSearch = !searchTerm || 
+                            description.includes(searchTerm) ||
+                            rechargeNumber.includes(searchTerm) ||
+                            productName.includes(searchTerm) ||
+                            logType.includes(searchTerm) ||
+                            idStr.includes(searchTerm);
+                            
+                        const matchesType = filterType === 'ALL' || log.type === filterType;
+                        
+                        return matchesSearch && matchesType;
+                    });
+                    
+                    renderLedgerData(filtered);
+                }
+
+                function renderLedgerData(logs) {
+                    if ($.fn.DataTable.isDataTable('#ledger-table')) {
+                        $('#ledger-table').DataTable().destroy();
+                    }
+                    
+                    const tbody = document.getElementById('ledger-table-body');
+                    tbody.innerHTML = '';
+                    
+                    if (logs.length === 0) {
+                        tbody.innerHTML = `
+                            <tr>
+                                <td colspan="6" style="text-align: center; padding: 4rem; color: var(--text-muted); font-size: 0.9rem;">
+                                    No ledger entries found matching filters.
+                                </td>
+                            </tr>
+                        `;
+                        document.getElementById('ledger-stat-credits').innerText = '₹0.00';
+                        document.getElementById('ledger-stat-debits').innerText = '₹0.00';
+                        document.getElementById('ledger-stat-refunds').innerText = '₹0.00';
+                        return;
+                    }
+                    
+                    let credits = 0;
+                    let debits = 0;
+                    let refunds = 0;
+                    
+                    logs.forEach(log => {
+                        const amount = parseFloat(log.amount);
+                        if (log.type === 'Credit') {
+                            credits += amount;
+                        } else if (log.type === 'Debit') {
+                            debits += Math.abs(amount);
+                        } else if (log.type === 'Refund') {
+                            refunds += amount;
+                        }
+                        
+                        const tr = document.createElement('tr');
+                        tr.style.borderBottom = '1px solid rgba(255, 255, 255, 0.04)';
+                        
+                        let badgeClass = 'badge-outline';
+                        if (log.type === 'Credit') badgeClass = 'badge-success';
+                        else if (log.type === 'Debit') badgeClass = 'badge-failed';
+                        else if (log.type === 'Refund') badgeClass = 'badge-pending';
+                        
+                        const amountColor = amount >= 0 ? 'var(--color-success)' : 'var(--color-failed)';
+                        const amountPrefix = amount >= 0 ? '+₹' : '-₹';
+                        
+                        let descHtml = escapeHtml(log.description);
+                        if (log.recharge_number) {
+                            descHtml += ` <span style="font-size:0.75rem; color:var(--text-muted); display:block; margin-top:0.15rem;">Number: <code>${escapeHtml(log.recharge_number)}</code>${log.product_name ? ' | Provider: ' + escapeHtml(log.product_name) : ''}</span>`;
+                        }
+                        
+                        tr.innerHTML = `
+                            <td style="color: var(--text-secondary); font-size: 0.85rem; padding: 0.85rem;">${log.date_formatted}</td>
+                            <td style="padding: 0.85rem;"><span class="badge ${badgeClass}">${log.type}</span></td>
+                            <td style="font-weight: 500; font-size: 0.85rem; max-width: 320px; white-space: normal; word-break: break-word; padding: 0.85rem;">${descHtml}</td>
+                            <td style="text-align: right; font-family: monospace; font-size: 0.85rem; color: var(--text-secondary); padding: 0.85rem;">₹${parseFloat(log.balance_before).toFixed(2)}</td>
+                            <td style="text-align: right; font-family: monospace; font-weight: 700; color: ${amountColor}; font-size: 0.85rem; padding: 0.85rem;">${amountPrefix}${Math.abs(amount).toFixed(2)}</td>
+                            <td style="text-align: right; font-family: monospace; font-weight: 700; color: var(--accent-cyan); font-size: 0.85rem; padding: 0.85rem;">₹${parseFloat(log.balance_after).toFixed(2)}</td>
+                        `;
+                        tbody.appendChild(tr);
+                    });
+                    
+                    document.getElementById('ledger-stat-credits').innerText = '₹' + credits.toFixed(2);
+                    document.getElementById('ledger-stat-debits').innerText = '₹' + debits.toFixed(2);
+                    document.getElementById('ledger-stat-refunds').innerText = '₹' + refunds.toFixed(2);
+
+                    // Initialize DataTable
+                    $('#ledger-table').DataTable({
+                        "order": [[0, "desc"]],
+                        "pageLength": 10,
+                        "lengthMenu": [5, 10, 25, 50, 100],
+                        "dom": 'rtip',
+                        "language": {
+                            "emptyTable": "No ledger transactions found matching filters.",
+                            "info": "Showing _START_ to _END_ of _TOTAL_ entries",
+                            "paginate": { "first": "«", "previous": "‹", "next": "›", "last": "»" }
+                        },
+                        "columnDefs": [
+                            { "orderable": false, "targets": [2] }
+                        ]
+                    });
+                }
+
+                function escapeHtml(text) {
+                    if (!text) return '';
+                    return text
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;")
+                        .replace(/'/g, "&#039;");
+                }
+
                 $(document).ready(function() {
                     if ($('#vendors-table').length > 0) {
                         $('#vendors-table').DataTable({
@@ -1579,7 +2362,8 @@ if (Auth::isAdminLoggedIn()) {
                                     <th>Category</th>
                                     <th>Product Name</th>
                                     <th>API Route Code</th>
-                                    <th style="text-align: center;">Mrobotics Company ID</th>
+                                    <th style="text-align: center;">Upstream Company/Op ID</th>
+                                    <th style="text-align: center;">API Provider</th>
                                     <th style="text-align: center;">Getting Commission (%)</th>
                                     <th style="text-align: center;">Selling Commission (%)</th>
                                     <th style="text-align: center;">Admin Margin (%)</th>
@@ -1604,13 +2388,28 @@ if (Auth::isAdminLoggedIn()) {
                                             <input type="hidden" name="action" value="update_commission">
                                             <input type="hidden" name="product_id" value="<?php echo $p['id']; ?>">
                                             <td>
-                                                <input type="number" name="company_id" class="form-control" value="<?php echo (int)($p['company_id'] ?? 1); ?>" style="width: 80px; text-align: center; padding: 0.4rem; margin: 0 auto;" required>
+                                                <div style="display: flex; flex-direction: column; align-items: center; gap: 0.25rem;">
+                                                    <input type="text" name="company_id" id="company-id-<?php echo $p['id']; ?>" class="form-control" value="<?php echo htmlspecialchars($p['company_id'] ?? '1'); ?>" style="width: 70px; text-align: center; padding: 0.4rem;" required>
+                                                    <a href="javascript:void(0)" onclick='openProviderCodesModal(<?php echo $p['id']; ?>, "<?php echo addslashes(htmlspecialchars($p['name'])); ?>", <?php echo htmlspecialchars(json_encode($p['provider_codes'] ?? '{}')); ?>)' style="font-size: 0.72rem; color: var(--accent-cyan); text-decoration: none; font-weight: 600;" title="Manage Operator Codes for each API Provider">⚙️ Map APIs</a>
+                                                </div>
                                             </td>
                                             <td>
-                                                <input type="number" step="0.01" min="0" max="100" name="getting_commission" class="form-control" value="<?php echo $getting; ?>" style="width: 80px; text-align: center; padding: 0.4rem; margin: 0 auto;">
+                                                <select name="api_provider" class="form-control" style="width: 140px; padding: 0.4rem; margin: 0 auto; background: var(--bg-card); color: var(--text-primary); border-color: var(--border-color);" onchange='onProviderChange(<?php echo $p['id']; ?>, this, <?php echo htmlspecialchars(json_encode($p['provider_codes'] ?? '{}')); ?>)'>
+                                                    <?php foreach ($allApiProviders as $gp):
+                                                        $gLabel = !empty($gp['api_display_name']) ? $gp['api_display_name'] : strtoupper($gp['api_provider']);
+                                                    ?>
+                                                        <option value="<?php echo htmlspecialchars($gp['api_provider']); ?>" <?php echo ($p['api_provider'] ?? '') === $gp['api_provider'] ? 'selected' : ''; ?>><?php echo htmlspecialchars($gLabel); ?></option>
+                                                    <?php endforeach; ?>
+                                                    <?php if (empty($allApiProviders)): ?>
+                                                        <option value="mrobotics" selected>Default (MRobotics)</option>
+                                                    <?php endif; ?>
+                                                </select>
                                             </td>
                                             <td>
-                                                <input type="number" step="0.01" min="0" max="100" name="selling_commission" class="form-control" value="<?php echo $selling; ?>" style="width: 80px; text-align: center; padding: 0.4rem; margin: 0 auto;">
+                                                <input type="number" step="0.01" min="0" max="100" name="getting_commission" class="form-control" value="<?php echo $getting; ?>" style="width: 75px; text-align: center; padding: 0.4rem; margin: 0 auto;">
+                                            </td>
+                                            <td>
+                                                <input type="number" step="0.01" min="0" max="100" name="selling_commission" class="form-control" value="<?php echo $selling; ?>" style="width: 75px; text-align: center; padding: 0.4rem; margin: 0 auto;">
                                             </td>
                                             <td style="font-size: 1.05rem; font-weight: 800; text-align: center; <?php echo $margin >= 0 ? 'color: var(--color-success);' : 'color: var(--color-failed);'; ?>">
                                                 <?php echo number_format($margin, 2); ?>%
@@ -1674,8 +2473,22 @@ if (Auth::isAdminLoggedIn()) {
                             </div>
                             
                             <div class="form-group">
-                                <label class="form-label">Mrobotics Company ID</label>
+                                <label class="form-label">Upstream Operator ID</label>
                                 <input type="number" name="company_id" class="form-control" placeholder="e.g. 5" value="1" required>
+                            </div>
+                            
+                            <div class="form-group">
+                                <label class="form-label">API Provider Routing</label>
+                                <select name="api_provider" class="form-control" required>
+                                    <?php foreach ($allApiProviders as $gp):
+                                        $gLabel = !empty($gp['api_display_name']) ? $gp['api_display_name'] : strtoupper($gp['api_provider']);
+                                    ?>
+                                        <option value="<?php echo htmlspecialchars($gp['api_provider']); ?>"><?php echo htmlspecialchars($gLabel); ?></option>
+                                    <?php endforeach; ?>
+                                    <?php if (empty($allApiProviders)): ?>
+                                        <option value="mrobotics" selected>Default (MRobotics)</option>
+                                    <?php endif; ?>
+                                </select>
                             </div>
                             
                             <div class="grid-cols-2">
@@ -1697,12 +2510,92 @@ if (Auth::isAdminLoggedIn()) {
                     </div>
                 </div>
 
-                <script>
+                 <script>
                 function openProductModal() {
                     document.getElementById('product-modal').classList.add('active');
                 }
                 function closeProductModal() {
                     document.getElementById('product-modal').classList.remove('active');
+                }
+                </script>
+
+                <!-- MANAGE OPERATOR CODES MODAL -->
+                <div class="modal-overlay" id="provider-codes-modal">
+                    <div class="modal-content" style="max-width: 480px; width: 100%;">
+                        <div class="panel-header" style="margin-bottom: 1.25rem;">
+                            <h3 class="panel-title" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width: 20px;">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                                </svg>
+                                Map Provider Operator Codes
+                            </h3>
+                            <button type="button" onclick="closeProviderCodesModal()" style="background: none; border: none; color: var(--text-secondary); cursor: pointer; font-size: 1.5rem; font-weight: bold; line-height: 1;" title="Close Modal">&times;</button>
+                        </div>
+                        <p style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 1rem;">Set the provider-specific Operator Code/ID for <strong id="pc-product-name" style="color: var(--accent-cyan);"></strong>.</p>
+                        
+                        <form action="index.php?view=commissions" method="POST">
+                            <input type="hidden" name="action" value="update_provider_codes">
+                            <input type="hidden" id="pc-product-id" name="product_id" value="0">
+                            
+                            <div style="max-height: 320px; overflow-y: auto; padding-right: 0.5rem; margin-bottom: 1rem; display: flex; flex-direction: column; gap: 0.25rem;">
+                                <?php foreach ($allApiProviders as $gp): 
+                                    $gLabel = !empty($gp['api_display_name']) ? $gp['api_display_name'] : strtoupper($gp['api_provider']);
+                                ?>
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 0; border-bottom: 1px solid var(--border-color);">
+                                        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                                            <span style="font-weight: 600; font-size: 0.85rem; color: var(--text-primary);"><?php echo htmlspecialchars($gLabel); ?></span>
+                                            <code style="font-size: 0.7rem; opacity: 0.6; background: var(--bg-dark); padding: 0.15rem 0.35rem; border-radius: 4px;"><?php echo htmlspecialchars($gp['api_provider']); ?></code>
+                                        </div>
+                                        <input type="text" name="provider_codes[<?php echo htmlspecialchars($gp['api_provider']); ?>]" class="form-control provider-code-input" data-provider="<?php echo htmlspecialchars($gp['api_provider']); ?>" placeholder="e.g. 5 or JIO_PRE" style="width: 180px; margin: 0; padding: 0.4rem 0.6rem; font-size: 0.8rem;">
+                                    </div>
+                                <?php endforeach; ?>
+                                <?php if (empty($allApiProviders)): ?>
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 0; border-bottom: 1px solid var(--border-color);">
+                                        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                                            <span style="font-weight: 600; font-size: 0.85rem; color: var(--text-primary);">MRobotics (Default)</span>
+                                            <code style="font-size: 0.7rem; opacity: 0.6; background: var(--bg-dark); padding: 0.15rem 0.35rem; border-radius: 4px;">mrobotics</code>
+                                        </div>
+                                        <input type="text" name="provider_codes[mrobotics]" class="form-control provider-code-input" data-provider="mrobotics" placeholder="e.g. 5" style="width: 180px; margin: 0; padding: 0.4rem 0.6rem; font-size: 0.8rem;">
+                                    </div>
+                                <?php endif; ?>
+                            </div>
+                            
+                            <div class="modal-footer" style="margin-top: 1.5rem;">
+                                <button type="button" class="btn" onclick="closeProviderCodesModal()">Cancel</button>
+                                <button type="submit" class="btn btn-cyan">Save Operator Codes</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <script>
+                function openProviderCodesModal(productId, productName, providerCodesJson) {
+                    document.getElementById('pc-product-id').value = productId;
+                    document.getElementById('pc-product-name').innerText = productName;
+                    
+                    const codes = typeof providerCodesJson === 'string' ? JSON.parse(providerCodesJson || '{}') : (providerCodesJson || {});
+                    
+                    const inputs = document.querySelectorAll('.provider-code-input');
+                    inputs.forEach(input => {
+                        const provider = input.dataset.provider;
+                        input.value = codes[provider] !== undefined ? codes[provider] : '';
+                    });
+                    
+                    document.getElementById('provider-codes-modal').classList.add('active');
+                }
+                
+                function closeProviderCodesModal() {
+                    document.getElementById('provider-codes-modal').classList.remove('active');
+                }
+                
+                function onProviderChange(productId, selectEl, providerCodesJson) {
+                    const codes = typeof providerCodesJson === 'string' ? JSON.parse(providerCodesJson || '{}') : (providerCodesJson || {});
+                    const provider = selectEl.value;
+                    const companyInput = document.getElementById('company-id-' + productId);
+                    if (companyInput) {
+                        companyInput.value = codes[provider] !== undefined ? codes[provider] : companyInput.value;
+                    }
                 }
                 </script>
                 
@@ -1738,10 +2631,20 @@ if (Auth::isAdminLoggedIn()) {
 
                             <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: nowrap;">
                                 <label style="font-size:0.78rem; font-weight:600; color:var(--text-secondary); white-space:nowrap;">Vendor:</label>
-                                <select id="audit-vendor-filter" onchange="applyAuditVendorFilter()" class="form-control" style="min-width:180px; max-width:250px; padding:0.4rem 0.8rem; font-size:0.8rem; height:auto; background: var(--bg-dark); border: 1px solid var(--border-color); color: var(--text-primary); border-radius: 6px;">
+                                <select id="audit-vendor-filter" onchange="applyAuditVendorFilter()" class="form-control" style="min-width:140px; max-width:180px; padding:0.4rem 0.8rem; font-size:0.8rem; height:auto; background: var(--bg-dark); border: 1px solid var(--border-color); color: var(--text-primary); border-radius: 6px;">
                                     <option value="">— All Vendors —</option>
                                     <?php foreach ($auditVendors as $av): ?>
                                         <option value="<?php echo htmlspecialchars($av['company_name']); ?>"><?php echo htmlspecialchars($av['company_name']); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: nowrap;">
+                                <label style="font-size:0.78rem; font-weight:600; color:var(--text-secondary); white-space:nowrap;">API:</label>
+                                <select id="audit-api-filter" onchange="applyAuditApiFilter()" class="form-control" style="min-width:140px; max-width:180px; padding:0.4rem 0.8rem; font-size:0.8rem; height:auto; background: var(--bg-dark); border: 1px solid var(--border-color); color: var(--text-primary); border-radius: 6px;">
+                                    <option value="">— All APIs —</option>
+                                    <?php foreach ($auditApis as $aa): ?>
+                                        <option value="<?php echo htmlspecialchars($aa['api_name']); ?>"><?php echo htmlspecialchars($aa['api_name']); ?></option>
                                     <?php endforeach; ?>
                                 </select>
                                 <button onclick="resetAuditFilter()" class="btn btn-cyan" style="padding:0.4rem 0.9rem; font-size:0.78rem; display:flex; align-items:center; gap:0.3rem; height:36px; white-space: nowrap;">
@@ -1779,6 +2682,32 @@ if (Auth::isAdminLoggedIn()) {
                         </div>
                     </div>
 
+                    <!-- Product-wise Successful Sales Summary -->
+                    <div style="margin-top: 1.5rem; margin-bottom: 2rem; border-top: 1px dashed var(--border-color); padding-top: 1.5rem;">
+                        <h4 style="font-family: var(--font-heading); font-size: 0.9rem; font-weight: 700; color: var(--text-primary); margin-bottom: 0.85rem; display: flex; align-items: center; gap: 0.4rem;">
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width: 16px; height: 16px; color: var(--accent-cyan); display: inline-block;">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 3.055A9.003 9.003 0 1020.945 13H11V3.055z" />
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z" />
+                            </svg>
+                            Product-wise Successful Sales Summary
+                        </h4>
+                        <div id="product-summary-container" style="overflow-x: auto; border: 1px solid var(--border-color); border-radius: 12px; background: rgba(255, 255, 255, 0.04); padding: 0.25rem;">
+                            <table class="custom-table" id="product-summary-table" style="margin: 0; font-size: 0.8rem;">
+                                <thead>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <th style="padding: 0.65rem 1rem; color: var(--text-primary) !important;">Operator Product</th>
+                                        <th style="padding: 0.65rem 1rem; text-align: center; color: var(--text-primary) !important;">Success Count</th>
+                                        <th style="padding: 0.65rem 1rem; text-align: right; color: var(--text-primary) !important;">Total Recharged (Face Value)</th>
+                                        <th style="padding: 0.65rem 1rem; text-align: right; color: var(--text-primary) !important;">Admin Net Profit</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="product-summary-tbody">
+                                    <!-- Populated dynamically via Javascript -->
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
                     <div class="table-responsive">
                         <table class="custom-table" id="audit-tx-table" style="font-size: 0.8rem;">
                             <thead>
@@ -1787,6 +2716,7 @@ if (Auth::isAdminLoggedIn()) {
                                     <th>Ref ID</th>
                                     <th>Vendor</th>
                                     <th>Operator Product</th>
+                                    <th>Route API</th>
                                     <th>Subscriber</th>
                                     <th style="text-align:right;">Face Val</th>
                                     <th style="text-align:right;">Deducted</th>
@@ -1804,6 +2734,7 @@ if (Auth::isAdminLoggedIn()) {
                                             <td style="font-family: monospace; font-weight: 700; color: var(--accent-cyan); font-size:0.73rem;"><?php echo $t['system_txid']; ?></td>
                                             <td style="font-weight: 600;"><?php echo htmlspecialchars($t['company_name']); ?></td>
                                             <td><?php echo htmlspecialchars($t['product_name']); ?></td>
+                                            <td><span class="badge badge-outline" style="font-size:0.73rem; font-weight: 600;"><?php echo htmlspecialchars($t['api_name']); ?></span></td>
                                             <td style="font-weight: 700; font-family:monospace;"><?php echo htmlspecialchars($t['recharge_number']); ?></td>
                                             <td style="text-align:right; font-weight:700;" data-face="<?php echo (float)$t['requested_amount']; ?>">₹<?php echo number_format($t['requested_amount'], 2); ?></td>
                                             <td style="text-align:right;">₹<?php echo number_format($t['deducted_amount'], 2); ?></td>
@@ -1822,7 +2753,10 @@ if (Auth::isAdminLoggedIn()) {
                                             </td>
                                             <td style="font-family: monospace; font-size: 0.72rem;"><?php echo $t['upstream_txid'] ?: 'N/A'; ?></td>
                                             <td>
-                                                <button class="btn btn-icon" style="width:28px;height:28px;padding:0;font-size:0.7rem;border:1px solid var(--border-color);" title="View Raw Response" onclick="showAuditJson(<?php echo htmlspecialchars(json_encode($t['response_json'] ?? ''), ENT_QUOTES); ?>)">JSON</button>
+                                                <div style="display:flex; gap:0.25rem; align-items:center;">
+                                                    <button class="btn btn-icon" style="width:28px;height:28px;padding:0;font-size:0.7rem;border:1px solid var(--border-color);" title="View Raw Response" onclick="showAuditJson(<?php echo htmlspecialchars(json_encode($t['response_json'] ?? ''), ENT_QUOTES); ?>)">JSON</button>
+                                                    <button class="btn btn-cyan" style="padding:0.25rem 0.5rem; font-size:0.7rem; height:28px; display:inline-flex; align-items:center; justify-content:center;" onclick="openAdminTxModal(<?php echo $t['id']; ?>, '<?php echo $t['system_txid']; ?>', '<?php echo $t['status']; ?>')">Manage</button>
+                                                </div>
                                             </td>
                                         </tr>
                                     <?php endforeach; ?>
@@ -1855,18 +2789,33 @@ if (Auth::isAdminLoggedIn()) {
                         });
                     }
 
-                    // Vendor column filter via DataTables column search
+                    // Vendor & API column filters via DataTables custom search
                     if (typeof $.fn.dataTable !== 'undefined') {
                         $.fn.dataTable.ext.search.push(function(settings, data, dataIndex) {
                             if (settings.nTable.id !== 'audit-tx-table') return true;
-                            var selected = $('#audit-vendor-filter').val();
-                            if (!selected) return true;
-                            return data[2] === selected;
+                            
+                            // Vendor filter check (column 2)
+                            var selectedVendor = $('#audit-vendor-filter').val();
+                            if (selectedVendor && data[2] !== selectedVendor) {
+                                return false;
+                            }
+                            
+                            // API filter check (column 4)
+                            var selectedApi = $('#audit-api-filter').val();
+                            if (selectedApi && data[4] !== selectedApi) {
+                                return false;
+                            }
+                            
+                            return true;
                         });
                     }
                 });
 
                 function applyAuditVendorFilter() {
+                    if (auditTable) auditTable.draw();
+                }
+
+                function applyAuditApiFilter() {
                     if (auditTable) auditTable.draw();
                 }
 
@@ -1877,37 +2826,117 @@ if (Auth::isAdminLoggedIn()) {
                 function recalcAuditTotals(api) {
                     if (!api) return;
                     var totalFace = 0, refundedFace = 0, totalProfit = 0, totalComm = 0;
+                    
+                    var productTotals = {};
+
                     api.rows({ filter: 'applied' }).every(function(rowIdx) {
                         var row        = api.row(rowIdx).node();
                         var status     = $(row).attr('data-status') || '';
-                        var faceNode   = api.cell(rowIdx, 5).node();
-                        var commNode   = api.cell(rowIdx, 7).node();
-                        var profitNode = api.cell(rowIdx, 8).node();
+                        
+                        var productNode = api.cell(rowIdx, 3).node();
+                        var productName = $(productNode).text().trim();
+                        
+                        var faceNode   = api.cell(rowIdx, 6).node();
+                        var commNode   = api.cell(rowIdx, 8).node();
+                        var profitNode = api.cell(rowIdx, 9).node();
+                        
                         var face       = parseFloat($(faceNode).attr('data-face')) || 0;
+                        var profit     = parseFloat($(profitNode).attr('data-profit')) || 0;
+                        var comm       = parseFloat($(commNode).attr('data-vcomm')) || 0;
 
                         totalFace += face;
 
                         if (status === 'Refunded') {
-                            // Track refunded volume separately
                             refundedFace += face;
                         } else {
-                            // Only non-refunded rows contribute to profit & commission
-                            totalComm   += parseFloat($(commNode).attr('data-vcomm'))   || 0;
-                            totalProfit += parseFloat($(profitNode).attr('data-profit')) || 0;
+                            totalComm   += comm;
+                            totalProfit += profit;
+                            
+                            if (status === 'Success') {
+                                if (!productTotals[productName]) {
+                                    productTotals[productName] = {
+                                        count: 0,
+                                        amount: 0,
+                                        profit: 0
+                                    };
+                                }
+                                productTotals[productName].count += 1;
+                                productTotals[productName].amount += face;
+                                productTotals[productName].profit += profit;
+                            }
                         }
                     });
+                    
                     var netRecharge = totalFace - refundedFace;
                     var fmt = function(v) { return '₹' + v.toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2}); };
                     $('#audit-total-recharge').text(fmt(netRecharge));
                     $('#audit-total-refunded').text(fmt(refundedFace));
                     $('#audit-total-profit').text(fmt(totalProfit));
                     $('#audit-total-comm').text(fmt(totalComm));
+                    
+                    var tbody = $('#product-summary-tbody');
+                    tbody.empty();
+                    
+                    var productNames = Object.keys(productTotals);
+                    if (productNames.length === 0) {
+                        tbody.append(`
+                            <tr>
+                                <td colspan="4" style="text-align: center; padding: 2rem; color: var(--text-muted); font-size: 0.85rem;">
+                                    No successful transactions found for the selected filter.
+                                </td>
+                            </tr>
+                        `);
+                        return;
+                    }
+                    
+                    productNames.sort(function(a, b) {
+                        return productTotals[b].amount - productTotals[a].amount;
+                    });
+                    
+                    var grandCount = 0;
+                    var grandAmount = 0;
+                    var grandProfit = 0;
+                    
+                    productNames.forEach(function(pName) {
+                        var pData = productTotals[pName];
+                        grandCount += pData.count;
+                        grandAmount += pData.amount;
+                        grandProfit += pData.profit;
+                        
+                        tbody.append(`
+                            <tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.03);">
+                                <td style="font-weight: 700; color: var(--text-primary); padding: 0.65rem 1rem;">${$('<div>').text(pName).html()}</td>
+                                <td style="text-align: center; font-weight: 600; color: var(--accent-pink); padding: 0.65rem 1rem;">${pData.count.toLocaleString('en-IN')}</td>
+                                <td style="text-align: right; font-family: monospace; font-weight: 700; color: var(--accent-cyan); padding: 0.65rem 1rem;">₹${pData.amount.toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
+                                <td style="text-align: right; font-family: monospace; font-weight: 700; color: var(--color-success); padding: 0.65rem 1rem;">₹${pData.profit.toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
+                            </tr>
+                        `);
+                    });
+                    
+                    tbody.append(`
+                        <tr style="background: rgba(255, 255, 255, 0.03); font-weight: 800; border-top: 1px solid var(--border-color);">
+                            <td style="color: var(--text-primary); padding: 0.75rem 1rem;">GRAND TOTAL</td>
+                            <td style="text-align: center; color: var(--accent-pink); padding: 0.75rem 1rem;">${grandCount.toLocaleString('en-IN')}</td>
+                            <td style="text-align: right; font-family: monospace; color: var(--accent-cyan); padding: 0.75rem 1rem;">₹${grandAmount.toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
+                            <td style="text-align: right; font-family: monospace; color: var(--color-success); padding: 0.75rem 1rem;">₹${grandProfit.toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2})}</td>
+                        </tr>
+                    `);
+                }
+
+                function escapeHtml(str) {
+                    if (!str) return '';
+                    return String(str)
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;")
+                        .replace(/'/g, "&#039;");
                 }
 
                 function showAuditJson(raw) {
                     Swal.fire({
                         title: 'Upstream API Response',
-                        html: '<pre style="text-align:left; font-size:0.78rem; color:#a6accd; background:#0f111a; padding:1rem; border-radius:8px; max-height:350px; overflow:auto;">' + (raw || 'N/A') + '</pre>',
+                        html: '<pre style="text-align:left; font-size:0.78rem; color:#a6accd; background:#0f111a; padding:1rem; border-radius:8px; max-height:350px; overflow:auto; white-space:pre-wrap; word-break:break-all;">' + (escapeHtml(raw) || 'N/A') + '</pre>',
                         background: '#0a0c16',
                         color: '#f8fafc',
                         confirmButtonColor: '#06b6d4',
@@ -1915,7 +2944,242 @@ if (Auth::isAdminLoggedIn()) {
                     });
                 }
                 </script>
+
+                <!-- TRANSACTION MANAGEMENT MODAL -->
+                <div class="modal-overlay" id="admin-tx-modal" style="z-index: 1050;">
+                    <div class="modal-content" style="max-width: 800px;">
+                        <div class="panel-header" style="display:flex; justify-content:space-between; align-items:center; border-bottom:none; margin-bottom:1rem; padding-bottom:0;">
+                            <h3 class="modal-title" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;">
+                                ⚙️ Manage Transaction Status
+                            </h3>
+                            <button type="button" onclick="closeAdminTxModal()" style="background: none; border: none; color: var(--text-secondary); cursor: pointer; font-size: 1.5rem; font-weight: bold; line-height: 1;" title="Close Modal">&times;</button>
+                        </div>
+                        
+                        <div style="margin: 1rem 0; display:flex; flex-direction:column; gap:0.75rem;">
+                            <input type="hidden" id="admin-tx-id">
+                            <div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
+                                <div class="form-group">
+                                    <label class="form-label" style="font-size:0.75rem; color:var(--text-muted);">System Reference ID</label>
+                                    <input type="text" id="admin-tx-refid" class="form-control" style="font-size:0.8rem; background:rgba(255,255,255,0.02);" readonly>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label" style="font-size:0.75rem; color:var(--text-muted);">Current Status</label>
+                                    <input type="text" id="admin-tx-status" class="form-control" style="font-size:0.8rem; font-weight:700;" readonly>
+                                </div>
+                            </div>
+                            
+                            <div style="display:flex; gap:0.5rem; margin-top:0.5rem;">
+                                <button onclick="adminChangeTxStatus('Success')" class="btn btn-cyan" style="flex:1; font-size:0.78rem; font-weight:600; display:flex; align-items:center; justify-content:center; gap:0.25rem;">
+                                    ✓ Success
+                                </button>
+                                <button onclick="adminChangeTxStatus('Failed')" class="btn btn-danger" style="flex:1; background:var(--color-failed); border:none; font-size:0.78rem; font-weight:600; display:flex; align-items:center; justify-content:center; gap:0.25rem;">
+                                    ✗ Fail & Refund
+                                </button>
+                                <button onclick="adminUndoTxStatus()" id="admin-tx-undo-btn" class="btn btn-primary" style="flex:1; background:#8b5cf6; border:none; font-size:0.78rem; font-weight:600; display:none; align-items:center; justify-content:center; gap:0.25rem;">
+                                    ↩ Revert / Undo
+                                </button>
+                            </div>
+                        </div>
+                        
+                        <div style="border-top: 1px dashed var(--border-color); margin-top: 1.5rem; padding-top: 1rem;">
+                            <h4 style="font-size:0.8rem; font-weight:700; margin:0 0 0.5rem; color:var(--text-secondary); display:flex; justify-content:space-between; align-items:center;">
+                                📜 Event Log & Callback History
+                            </h4>
+                            <div class="table-responsive" style="max-height: 180px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px;">
+                                <table class="custom-table" style="font-size:0.7rem; margin-bottom:0;">
+                                    <thead>
+                                        <tr style="background:rgba(255,255,255,0.02);">
+                                            <th>Timestamp</th>
+                                            <th>Event Details</th>
+                                            <th>Action By</th>
+                                            <th>Push Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="admin-tx-history-tbody">
+                                        <!-- Loaded dynamically -->
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <script>
+                var currentManagedTxId = null;
+
+                function openAdminTxModal(txId, systemTxid, status) {
+                    currentManagedTxId = txId;
+                    document.getElementById('admin-tx-id').value = txId;
+                    document.getElementById('admin-tx-refid').value = systemTxid;
+                    document.getElementById('admin-tx-status').value = status;
+                    
+                    // Style current status input field dynamically
+                    const statusField = document.getElementById('admin-tx-status');
+                    statusField.style.color = '#ffffff';
+                    if (status === 'Success') {
+                        statusField.style.backgroundColor = 'rgba(16, 185, 129, 0.15)';
+                        statusField.style.borderColor = 'rgba(16, 185, 129, 0.3)';
+                        statusField.style.color = '#10b981';
+                    } else if (status === 'Refunded') {
+                        statusField.style.backgroundColor = 'rgba(244, 63, 94, 0.15)';
+                        statusField.style.borderColor = 'rgba(244, 63, 94, 0.3)';
+                        statusField.style.color = '#f43f5e';
+                    } else {
+                        statusField.style.backgroundColor = 'rgba(245, 158, 11, 0.15)';
+                        statusField.style.borderColor = 'rgba(245, 158, 11, 0.3)';
+                        statusField.style.color = '#f59e0b';
+                    }
+
+                    // Clear and load history logs
+                    const tbody = document.getElementById('admin-tx-history-tbody');
+                    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;">Loading logs...</td></tr>';
+                    
+                    document.getElementById('admin-tx-undo-btn').style.display = 'none';
+
+                    fetch('index.php?action=admin_get_tx_history&tx_id=' + txId)
+                        .then(res => res.json())
+                        .then(data => {
+                            if (data.success) {
+                                tbody.innerHTML = '';
+                                if (data.history && data.history.length > 0) {
+                                    data.history.forEach(h => {
+                                        const callbackBadge = h.callback_status === 'Success' 
+                                            ? '<span class="badge badge-success" style="font-size:0.6rem;">Sent</span>' 
+                                            : (h.callback_status === 'Failed' ? '<span class="badge badge-failed" style="font-size:0.6rem;" title="' + escapeHtml(h.callback_response || '') + '">Failed</span>' : '<span class="badge badge-outline" style="font-size:0.6rem;">N/A</span>');
+                                        
+                                        const row = `<tr>
+                                            <td style="white-space:nowrap;">${h.date_formatted}</td>
+                                            <td style="font-weight:600;">${escapeHtml(h.remark)} <span style="font-size:0.65rem;color:var(--text-muted);">(${h.old_status} ➔ ${h.new_status})</span></td>
+                                            <td>${escapeHtml(h.changed_by)}</td>
+                                            <td style="text-align:center;">${callbackBadge}</td>
+                                        </tr>`;
+                                        tbody.insertAdjacentHTML('beforeend', row);
+                                    });
+                                } else {
+                                    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);">No manual change logs recorded.</td></tr>';
+                                }
+                                
+                                if (data.can_undo) {
+                                    document.getElementById('admin-tx-undo-btn').style.display = 'inline-flex';
+                                }
+                            } else {
+                                tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--color-failed);">' + escapeHtml(data.message) + '</td></tr>';
+                            }
+                        })
+                        .catch(err => {
+                            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--color-failed);">Error fetching logs.</td></tr>';
+                        });
+
+                    document.getElementById('admin-tx-modal').classList.add('active');
+                }
+
+                function closeAdminTxModal() {
+                    document.getElementById('admin-tx-modal').classList.remove('active');
+                }
+
+                function adminChangeTxStatus(newStatus) {
+                    Swal.fire({
+                        title: 'Are you sure?',
+                        text: 'Change status to ' + newStatus + '? Wallet balance will adjust and Callback notifications will push to Vendor.',
+                        icon: 'warning',
+                        showCancelButton: true,
+                        confirmButtonColor: '#06b6d4',
+                        cancelButtonColor: '#f43f5e',
+                        confirmButtonText: 'Yes, change it!',
+                        background: '#0a0c16',
+                        color: '#f8fafc'
+                    }).then((result) => {
+                        if (result.isConfirmed) {
+                            Swal.showLoading();
+                            
+                            const formData = new FormData();
+                            formData.append('tx_id', currentManagedTxId);
+                            formData.append('new_status', newStatus);
+
+                            fetch('index.php?action=admin_change_tx_status', {
+                                method: 'POST',
+                                body: formData
+                            })
+                            .then(res => res.json())
+                            .then(data => {
+                                if (data.success) {
+                                    Swal.fire({
+                                        icon: 'success',
+                                        title: 'Updated!',
+                                        text: data.message,
+                                        background: '#0a0c16',
+                                        color: '#f8fafc',
+                                        confirmButtonColor: '#06b6d4'
+                                    }).then(() => {
+                                        window.location.reload();
+                                    });
+                                } else {
+                                    Swal.fire({
+                                        icon: 'error',
+                                        title: 'Failed',
+                                        text: data.message,
+                                        background: '#0a0c16',
+                                        color: '#f8fafc',
+                                        confirmButtonColor: '#f43f5e'
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+
+                function adminUndoTxStatus() {
+                    Swal.fire({
+                        title: 'Undo last action?',
+                        text: 'Revert the latest status change and adjust wallet balance / callback status back.',
+                        icon: 'question',
+                        showCancelButton: true,
+                        confirmButtonColor: '#8b5cf6',
+                        cancelButtonColor: '#f43f5e',
+                        confirmButtonText: 'Yes, Revert!',
+                        background: '#0a0c16',
+                        color: '#f8fafc'
+                    }).then((result) => {
+                        if (result.isConfirmed) {
+                            Swal.showLoading();
+                            
+                            const formData = new FormData();
+                            formData.append('tx_id', currentManagedTxId);
+
+                            fetch('index.php?action=admin_undo_tx_status', {
+                                method: 'POST',
+                                body: formData
+                            })
+                            .then(res => res.json())
+                            .then(data => {
+                                if (data.success) {
+                                    Swal.fire({
+                                        icon: 'success',
+                                        title: 'Reverted!',
+                                        text: data.message,
+                                        background: '#0a0c16',
+                                        color: '#f8fafc',
+                                        confirmButtonColor: '#06b6d4'
+                                    }).then(() => {
+                                        window.location.reload();
+                                    });
+                                } else {
+                                    Swal.fire({
+                                        icon: 'error',
+                                        title: 'Failed',
+                                        text: data.message,
+                                        background: '#0a0c16',
+                                        color: '#f8fafc',
+                                        confirmButtonColor: '#f43f5e'
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
                 
+                </script>
+
             <?php elseif ($view === 'billing'): ?>
                 <!-- SOFTWARE LICENSING LEDGER FOR ADMIN -->
                 <?php
@@ -2032,36 +3296,129 @@ if (Auth::isAdminLoggedIn()) {
                             </form>
                         </div>
 
-                        <!-- GLOBAL CONFIGURATION -->
-                        <div class="glass-panel" style="margin-bottom: 0;">
+                        <!-- AVAILABLE API TEMPLATES (1-CLICK INSTALL) -->
+                        <?php 
+                        $apiTemplatesList = [
+                            'mrobotics' => [
+                                'api_provider'     => 'mrobotics',
+                                'api_display_name' => 'MRobotics',
+                                'api_url'          => 'https://mrobotics.in/api/v1/recharge',
+                                'api_token'        => 'GLOBAL_MOCK_TOKEN_12345',
+                                'api_username'     => 'global_admin',
+                            ],
+                            'myskywallet' => [
+                                'api_provider'     => 'myskywallet',
+                                'api_display_name' => 'MY SKY WALLET',
+                                'api_url'          => 'https://www.myskywallet.com/apiservice.asmx/Recharge',
+                                'api_token'        => 'MOCK_SKY_WALLET_TOKEN_12345',
+                                'api_username'     => 'global_sky_admin',
+                            ],
+                            'ambika' => [
+                                'api_provider'     => 'ambika',
+                                'api_display_name' => 'Ambika',
+                                'api_url'          => 'https://ambikamultiservices.com/api/Recharge/DoRecharge',
+                                'api_token'        => 'MOCK_API3_TOKEN_12345',
+                                'api_username'     => 'global_api3_admin',
+                            ]
+                        ];
+                        $availableTemplates = [];
+                        foreach ($apiTemplatesList as $slug => $tmpl) {
+                            if (!in_array($slug, $installedProviders)) {
+                                $availableTemplates[$slug] = $tmpl;
+                            }
+                        }
+                        if (!empty($availableTemplates)):
+                        ?>
+                        <div class="glass-panel" style="margin-bottom: 1.5rem;">
                             <div class="panel-header">
-                                <h3 class="panel-title">Default Global Upstream Mappings</h3>
+                                <h3 class="panel-title" style="margin:0;">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:18px; display:inline; vertical-align:middle; margin-right:4px;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                                    1-Click Install API Templates
+                                </h3>
                             </div>
-                            <form action="index.php?view=settings" method="POST">
-                                <input type="hidden" name="action" value="update_api_settings">
-                                <input type="hidden" name="setting_id" value="<?php echo $globalSettings['id']; ?>">
-                                <input type="hidden" name="vendor_id" value="NULL">
-                                
-                                <div class="form-group">
-                                    <label class="form-label">Upstream Gateway URL Endpoint</label>
-                                    <input type="text" name="api_url" class="form-control" value="<?php echo htmlspecialchars($globalSettings['api_url']); ?>" placeholder="https://mrobotics.in/api/v1/recharge" required>
-                                    <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">This is the endpoint we forward requests to in production.</span>
-                                </div>
-                                
-                                <div class="form-group">
-                                    <label class="form-label">API Authorization Token (Secret Key)</label>
-                                    <input type="text" name="api_token" class="form-control" value="<?php echo htmlspecialchars($globalSettings['api_token']); ?>" placeholder="Enter upstream secret key" required>
-                                    <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Use <code>GLOBAL_MOCK_TOKEN_12345</code> to enable the Sandbox simulator.</span>
-                                </div>
-                                
-                                <div class="form-group">
-                                    <label class="form-label">API Gateway Username (Optional)</label>
-                                    <input type="text" name="api_username" class="form-control" value="<?php echo htmlspecialchars($globalSettings['api_username'] ?? ''); ?>" placeholder="Enter integration username if required">
-                                </div>
-                                
-                                <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 1rem;">Save Global Credentials</button>
-                            </form>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin:0.5rem 0 1rem;">Choose from our pre-defined operator configurations to instantly add them to your active integrations.</p>
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem;">
+                                <?php foreach ($availableTemplates as $slug => $tmpl): ?>
+                                    <div style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 12px; padding: 1rem; display: flex; flex-direction: column; justify-content: space-between; gap: 0.75rem;">
+                                        <div>
+                                            <h4 style="font-size: 0.85rem; font-weight: 700; color: #fff; margin-bottom: 0.25rem;"><?php echo htmlspecialchars($tmpl['api_display_name']); ?></h4>
+                                            <code style="font-size: 0.7rem; color: var(--accent-cyan);"><?php echo htmlspecialchars($slug); ?></code>
+                                        </div>
+                                        <form action="index.php?view=settings" method="POST" style="margin: 0;">
+                                            <input type="hidden" name="action" value="install_api_template">
+                                            <input type="hidden" name="provider_slug" value="<?php echo htmlspecialchars($slug); ?>">
+                                            <button type="submit" class="btn btn-cyan" style="width: 100%; padding: 0.35rem 0.5rem; font-size: 0.75rem; text-align: center; justify-content: center; height: auto;">
+                                                ⚙️ Install Integration
+                                            </button>
+                                        </form>
+                                    </div>
+                                <?php endforeach; ?>
+                            </div>
                         </div>
+                        <?php endif; ?>
+
+                        <!-- DYNAMIC API INTEGRATIONS MANAGEMENT -->
+                        <div class="glass-panel" style="margin-bottom: 1.5rem;">
+                            <div class="panel-header" style="display:flex; justify-content:space-between; align-items:center;">
+                                <h3 class="panel-title" style="margin:0;">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:18px; display:inline; vertical-align:middle; margin-right:4px;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                                    Upstream API Integrations
+                                </h3>
+                                <button onclick="openAddApiModal()" class="btn btn-cyan" style="padding:0.35rem 0.9rem; font-size:0.8rem; display:flex; align-items:center; gap:0.35rem;">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:14px;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
+                                    Add New API
+                                </button>
+                            </div>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin:0.5rem 0 1rem;">Configure all upstream recharge API providers. Each entry stores the full request/response parameter mapping so you can integrate any API, not just the defaults.</p>
+                            <?php if (empty($globalApiProviders)): ?>
+                                <div style="text-align:center; padding:2rem; color:var(--text-muted);">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:40px; opacity:0.3; margin-bottom:0.5rem;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+                                    <p style="font-size:0.85rem;">No API integrations configured yet. Click <strong>Add New API</strong> to get started.</p>
+                                </div>
+                            <?php else: ?>
+                                <div class="table-responsive">
+                                    <table class="custom-table" style="font-size:0.8rem;">
+                                        <thead>
+                                            <tr>
+                                                <th>API Name</th>
+                                                <th>Provider Key</th>
+                                                <th>Endpoint URL</th>
+                                                <th>Token (Masked)</th>
+                                                <th>Method</th>
+                                                <th style="text-align:center;">Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <?php foreach ($globalApiProviders as $ap):
+                                                $ep = !empty($ap['extra_params']) ? json_decode($ap['extra_params'], true) : [];
+                                                $displayName = !empty($ap['api_display_name']) ? $ap['api_display_name'] : strtoupper($ap['api_provider']);
+                                                $reqMethod = $ep['request_method'] ?? 'POST';
+                                            ?>
+                                            <tr>
+                                                <td style="font-weight:700;">
+                                                    <span style="display:inline-flex; align-items:center; gap:0.4rem;">
+                                                        <span style="width:8px; height:8px; background: linear-gradient(135deg, var(--accent-cyan), var(--accent-purple)); border-radius:50%; display:inline-block;"></span>
+                                                        <?php echo htmlspecialchars($displayName); ?>
+                                                    </span>
+                                                </td>
+                                                <td><code style="font-size:0.75rem; color:var(--accent-pink);"><?php echo htmlspecialchars($ap['api_provider']); ?></code></td>
+                                                <td style="font-size:0.72rem; color:var(--text-muted); max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="<?php echo htmlspecialchars($ap['api_url']); ?>"><?php echo htmlspecialchars($ap['api_url']); ?></td>
+                                                <td style="font-family:monospace;"><?php echo substr($ap['api_token'], 0, 6); ?>***</td>
+                                                <td><span class="badge <?php echo $reqMethod === 'GET' ? 'badge-outline' : 'badge-success'; ?>" style="font-size:0.65rem;"><?php echo htmlspecialchars($reqMethod); ?></span></td>
+                                                <td style="text-align:center;">
+                                                    <div style="display:flex; gap:0.35rem; justify-content:center;">
+                                                        <button onclick="openEditApiModal(<?php echo $ap['id']; ?>, <?php echo htmlspecialchars(json_encode($ap), ENT_QUOTES); ?>)" class="btn btn-cyan" style="padding:0.25rem 0.55rem; font-size:0.7rem; height:auto;">Edit</button>
+                                                        <button onclick="confirmDeleteApi(<?php echo $ap['id']; ?>, '<?php echo addslashes(htmlspecialchars($displayName)); ?>')" class="btn btn-danger" style="padding:0.25rem 0.55rem; font-size:0.7rem; height:auto; background:var(--color-failed); border:none;">Delete</button>
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                            <?php endforeach; ?>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            <?php endif; ?>
+                        </div>
+
 
                         <!-- CHANGE ADMIN PASSWORD -->
                         <div class="glass-panel" style="margin-bottom: 0;">
@@ -2115,6 +3472,20 @@ if (Auth::isAdminLoggedIn()) {
                                 </div>
                                 
                                 <div class="form-group">
+                                    <label class="form-label">API Provider Routing</label>
+                                    <select name="api_provider" class="form-control" required id="custom-route-api-provider">
+                                        <?php foreach ($globalApiProviders as $gp): 
+                                            $gpLabel = !empty($gp['api_display_name']) ? $gp['api_display_name'] : strtoupper($gp['api_provider']);
+                                        ?>
+                                            <option value="<?php echo htmlspecialchars($gp['api_provider']); ?>"><?php echo htmlspecialchars($gpLabel); ?></option>
+                                        <?php endforeach; ?>
+                                        <?php if (empty($globalApiProviders)): ?>
+                                            <option value="" disabled>— No API providers configured —</option>
+                                        <?php endif; ?>
+                                    </select>
+                                </div>
+                                
+                                <div class="form-group">
                                     <label class="form-label">Custom Upstream URL Endpoint</label>
                                     <input type="text" name="api_url" class="form-control" value="https://mrobotics.in/api/v1/recharge" required id="custom-route-api-url">
                                 </div>
@@ -2145,6 +3516,7 @@ if (Auth::isAdminLoggedIn()) {
                                     <thead>
                                         <tr>
                                             <th>Partner</th>
+                                            <th>API Provider</th>
                                             <th>Auth Token (Masked)</th>
                                             <th>Custom URL Target</th>
                                             <th style="text-align: center;">Actions</th>
@@ -2154,11 +3526,12 @@ if (Auth::isAdminLoggedIn()) {
                                         <?php foreach ($customOverrides as $co): ?>
                                                 <tr>
                                                     <td style="font-weight: 700;"><?php echo htmlspecialchars($co['company_name']); ?></td>
+                                                    <td><span class="badge badge-outline"><?php echo htmlspecialchars(strtoupper($co['api_provider'] ?? 'mrobotics')); ?></span></td>
                                                     <td style="font-family: monospace;"><?php echo substr($co['api_token'], 0, 5); ?>***</td>
                                                     <td style="font-size: 0.75rem; color: var(--text-muted); word-break: break-all;"><?php echo htmlspecialchars($co['api_url']); ?></td>
                                                     <td style="text-align: center;">
                                                         <div style="display: flex; gap: 0.35rem; justify-content: center;">
-                                                            <a href="javascript:void(0)" onclick="editCustomRule(<?php echo $co['id']; ?>, <?php echo $co['vendor_id']; ?>, '<?php echo addslashes(htmlspecialchars($co['api_url'])); ?>', '<?php echo addslashes(htmlspecialchars($co['api_token'])); ?>', '<?php echo addslashes(htmlspecialchars($co['api_username'] ?? '')); ?>')" class="btn btn-cyan" style="padding: 0.25rem 0.5rem; font-size: 0.7rem; height: auto; text-decoration: none !important;">Edit</a>
+                                                            <a href="javascript:void(0)" onclick="editCustomRule(<?php echo $co['id']; ?>, <?php echo $co['vendor_id']; ?>, '<?php echo addslashes(htmlspecialchars($co['api_url'])); ?>', '<?php echo addslashes(htmlspecialchars($co['api_token'])); ?>', '<?php echo addslashes(htmlspecialchars($co['api_username'] ?? '')); ?>', '<?php echo addslashes(htmlspecialchars($co['api_provider'] ?? 'mrobotics')); ?>')" class="btn btn-cyan" style="padding: 0.25rem 0.5rem; font-size: 0.7rem; height: auto; text-decoration: none !important;">Edit</a>
                                                             <a href="javascript:void(0)" onclick="confirmDeleteCustomRule(<?php echo $co['id']; ?>)" class="btn btn-danger" style="padding: 0.25rem 0.5rem; font-size: 0.7rem; height: auto; background: var(--color-failed); border: none; text-decoration: none !important;">Delete</a>
                                                         </div>
                                                     </td>
@@ -2504,6 +3877,16 @@ if (Auth::isAdminLoggedIn()) {
                 <script>
                 var logsTable = null;
 
+                function escapeHtml(str) {
+                    if (!str) return '';
+                    return String(str)
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;")
+                        .replace(/'/g, "&#039;");
+                }
+
                 $(document).ready(function() {
                     if ($('#apilogs-table').length > 0) {
                         logsTable = $('#apilogs-table').DataTable({
@@ -2540,63 +3923,8 @@ if (Auth::isAdminLoggedIn()) {
                 }
 
                 function resetLogsFilter() {
-                    window.location.href = 'index.php?view=apilogs';
-                }
-
-                function showPayloadModal(title, bodyText, headersText) {
-                    let bodyJson = bodyText;
-                    let headersJson = headersText;
-                    
-                    // Format JSON beautifully if possible
-                    try {
-                        let parsed = JSON.parse(bodyText);
-                        bodyJson = JSON.stringify(parsed, null, 2);
-                    } catch(e) {}
-                    
-                    try {
-                        let parsedHeaders = JSON.parse(headersText);
-                        headersJson = JSON.stringify(parsedHeaders, null, 2);
-                    } catch(e) {}
-
-                    let htmlContent = '';
-                    if (headersJson && headersJson !== '""' && headersJson !== 'null' && headersJson !== '{}') {
-                        htmlContent += '<div style="margin-bottom:0.75rem;"><strong style="color:var(--accent-cyan); font-size:0.8rem; display:block; text-align:left; margin-bottom:0.35rem;">Request Headers:</strong>' +
-                                       '<pre style="text-align:left; font-size:0.75rem; color:#a6accd; background:#0f111a; padding:0.75rem; border-radius:6px; max-height:150px; overflow:auto; margin:0;">' + headersJson + '</pre></div>';
-                    }
-                    
-                    htmlContent += '<div><strong style="color:var(--accent-pink); font-size:0.8rem; display:block; text-align:left; margin-bottom:0.35rem;">JSON Payload:</strong>' +
-                                   '<pre style="text-align:left; font-size:0.78rem; color:#ebd1ff; background:#0f111a; padding:1rem; border-radius:8px; max-height:280px; overflow:auto; margin:0; white-space:pre-wrap; word-break:break-all;">' + (bodyJson || 'N/A') + '</pre></div>';
-
-                    Swal.fire({
-                        title: title,
-                        html: htmlContent,
-                        background: '#0a0c16',
-                        color: '#f8fafc',
-                        confirmButtonColor: '#06b6d4',
-                        width: '600px'
-                    });
-                }
-
-                $(document).ready(function() {
-                    // Log type column filter
-                    if (typeof $.fn.dataTable !== 'undefined') {
-                        $.fn.dataTable.ext.search.push(function(settings, data, dataIndex) {
-                            if (settings.nTable.id !== 'apilogs-table') return true;
-                            var selected = $('#log-type-filter').val();
-                            if (!selected) return true;
-                            
-                            var rowType = $(settings.aoData[dataIndex].nTr).attr('data-type') || '';
-                            return rowType === selected;
-                        });
-                    }
-                });
-
-                function applyLogTypeFilter() {
-                    if (logsTable) logsTable.draw();
-                }
-
-                function resetLogsFilter() {
-                    document.getElementById('log-type-filter').value = '';
+                    var filterEl = document.getElementById('log-type-filter');
+                    if (filterEl) filterEl.value = '';
                     if (logsTable) logsTable.draw();
                 }
 
@@ -2618,11 +3946,11 @@ if (Auth::isAdminLoggedIn()) {
                     let htmlContent = '';
                     if (headersJson && headersJson !== '""' && headersJson !== 'null' && headersJson !== '{}') {
                         htmlContent += '<div style="margin-bottom:0.75rem;"><strong style="color:var(--accent-cyan); font-size:0.8rem; display:block; text-align:left; margin-bottom:0.35rem;">Request Headers:</strong>' +
-                                       '<pre style="text-align:left; font-size:0.75rem; color:#a6accd; background:#0f111a; padding:0.75rem; border-radius:6px; max-height:150px; overflow:auto; margin:0;">' + headersJson + '</pre></div>';
+                                       '<pre style="text-align:left; font-size:0.75rem; color:#a6accd; background:#0f111a; padding:0.75rem; border-radius:6px; max-height:150px; overflow:auto; margin:0; white-space:pre-wrap; word-break:break-all;">' + escapeHtml(headersJson) + '</pre></div>';
                     }
                     
-                    htmlContent += '<div><strong style="color:var(--accent-pink); font-size:0.8rem; display:block; text-align:left; margin-bottom:0.35rem;">JSON Payload:</strong>' +
-                                   '<pre style="text-align:left; font-size:0.78rem; color:#ebd1ff; background:#0f111a; padding:1rem; border-radius:8px; max-height:280px; overflow:auto; margin:0; white-space:pre-wrap; word-break:break-all;">' + (bodyJson || 'N/A') + '</pre></div>';
+                    htmlContent += '<div><strong style="color:var(--accent-pink); font-size:0.8rem; display:block; text-align:left; margin-bottom:0.35rem;">Response Payload:</strong>' +
+                                   '<pre style="text-align:left; font-size:0.78rem; color:#ebd1ff; background:#0f111a; padding:1rem; border-radius:8px; max-height:280px; overflow:auto; margin:0; white-space:pre-wrap; word-break:break-all;">' + (escapeHtml(bodyJson) || 'N/A') + '</pre></div>';
 
                     Swal.fire({
                         title: title,
@@ -2671,7 +3999,7 @@ if (Auth::isAdminLoggedIn()) {
             }
 
             // Custom routing rules editor helper
-            function editCustomRule(id, vendorId, apiUrl, apiToken, apiUsername) {
+            function editCustomRule(id, vendorId, apiUrl, apiToken, apiUsername, apiProvider) {
                 document.getElementById('custom-route-title').innerText = 'Edit Vendor Custom Route Override';
                 document.getElementById('custom-route-setting-id').value = id;
                 document.getElementById('custom-route-vendor-id').value = vendorId;
@@ -2679,6 +4007,7 @@ if (Auth::isAdminLoggedIn()) {
                 document.getElementById('custom-route-api-url').value = apiUrl;
                 document.getElementById('custom-route-api-token').value = apiToken;
                 document.getElementById('custom-route-api-username').value = apiUsername;
+                document.getElementById('custom-route-api-provider').value = apiProvider || 'mrobotics';
                 document.getElementById('custom-route-submit-btn').innerText = 'Update Custom Routing Rule';
                 document.getElementById('custom-route-cancel-btn').style.display = 'block';
                 
@@ -2694,6 +4023,7 @@ if (Auth::isAdminLoggedIn()) {
                 document.getElementById('custom-route-api-url').value = 'https://mrobotics.in/api/v1/recharge';
                 document.getElementById('custom-route-api-token').value = '';
                 document.getElementById('custom-route-api-username').value = '';
+                document.getElementById('custom-route-api-provider').value = 'mrobotics';
                 document.getElementById('custom-route-submit-btn').innerText = 'Create Custom Routing Rule';
                 document.getElementById('custom-route-cancel-btn').style.display = 'none';
             }
@@ -2765,7 +4095,303 @@ if (Auth::isAdminLoggedIn()) {
                     }
                 }
             });
+            // ===== API PROVIDER MANAGEMENT MODAL =====
+            function openAddApiModal() {
+                document.getElementById('api-modal-title').innerText = 'Add New API Integration';
+                document.getElementById('api-modal-setting-id').value = '0';
+                document.getElementById('api-modal-form').reset();
+                document.getElementById('api-modal-provider-slug').readOnly = false;
+                document.getElementById('api-modal-extra-params-container').innerHTML = ''; // clear dynamic rows
+                document.getElementById('api-modal-overlay').classList.add('active');
+            }
+
+            function openEditApiModal(id, data) {
+                document.getElementById('api-modal-title').innerText = 'Edit API Integration';
+                document.getElementById('api-modal-setting-id').value = id;
+                document.getElementById('api-modal-display-name').value = data.api_display_name || '';
+                document.getElementById('api-modal-provider-slug').value = data.api_provider || '';
+                document.getElementById('api-modal-provider-slug').readOnly = true;
+                document.getElementById('api-modal-url').value = data.api_url || '';
+                document.getElementById('api-modal-token').value = data.api_token || '';
+                document.getElementById('api-modal-username').value = data.api_username || '';
+                
+                let ep = {};
+                try { ep = JSON.parse(data.extra_params || '{}'); } catch(e) {}
+                
+                document.getElementById('api-modal-method').value = ep.request_method || 'POST';
+                document.getElementById('api-modal-format').value = ep.request_format || 'form';
+                document.getElementById('api-modal-field-token').value = ep.field_token || 'api_token';
+                document.getElementById('api-modal-field-mobile').value = ep.field_mobile || 'mobile_no';
+                document.getElementById('api-modal-field-operator').value = ep.field_operator || 'company_id';
+                document.getElementById('api-modal-operator-value-type').value = ep.operator_value_type || 'numeric';
+                document.getElementById('api-modal-field-amount').value = ep.field_amount || 'amount';
+                document.getElementById('api-modal-field-refid').value = ep.field_refid || 'order_id';
+                
+                // Populate dynamic extra parameters
+                const container = document.getElementById('api-modal-extra-params-container');
+                container.innerHTML = ''; // clear previous
+                
+                let extraFixed = {};
+                try {
+                    const extraStr = ep.field_extra || '';
+                    if (extraStr !== '') {
+                        extraFixed = JSON.parse(extraStr);
+                    }
+                } catch(e) {}
+                
+                for (const key in extraFixed) {
+                    if (extraFixed.hasOwnProperty(key)) {
+                        addExtraParamRow(key, extraFixed[key]);
+                    }
+                }
+                
+                document.getElementById('api-modal-response-format').value = ep.response_format || 'json';
+                document.getElementById('api-modal-response-status').value = ep.response_status_field || 'status';
+                document.getElementById('api-modal-response-success').value = ep.response_success_values || 'success,SUCCESS';
+                document.getElementById('api-modal-response-failed').value = ep.response_failed_values || 'failure,failed,FAILED';
+                document.getElementById('api-modal-response-txid').value = ep.response_txid_field || 'tnx_id';
+                
+                document.getElementById('api-modal-overlay').classList.add('active');
+            }
+
+            function closeApiModal() {
+                document.getElementById('api-modal-overlay').classList.remove('active');
+            }
+
+            function confirmDeleteApi(id, name) {
+                Swal.fire({
+                    title: 'Delete API Integration?',
+                    text: 'Delete "' + name + '"? Any products assigned to this provider will stop routing correctly.',
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonText: 'Yes, delete it!',
+                    cancelButtonText: 'Keep it',
+                    confirmButtonColor: 'var(--color-failed)',
+                    cancelButtonColor: 'var(--text-secondary)',
+                    background: 'var(--bg-card)',
+                    color: 'var(--text-primary)'
+                }).then(result => {
+                    if (result.isConfirmed) {
+                        window.location.href = 'index.php?view=settings&action=delete_api_settings&setting_id=' + id;
+                    }
+                });
+            }
+
+            function addExtraParamRow(key, val) {
+                const container = document.getElementById('api-modal-extra-params-container');
+                const div = document.createElement('div');
+                div.className = 'extra-param-row';
+                div.style.display = 'flex';
+                div.style.gap = '0.5rem';
+                div.innerHTML = `
+                    <input type="text" placeholder="Parameter Key" class="form-control extra-param-key" value="${escapeHtml(key)}" style="flex:1; font-size:0.75rem; padding:0.4rem;">
+                    <input type="text" placeholder="Parameter Value" class="form-control extra-param-value" value="${escapeHtml(val)}" style="flex:1; font-size:0.75rem; padding:0.4rem;">
+                    <button type="button" class="btn" onclick="this.parentElement.remove()" style="padding:0.4rem 0.6rem; height:auto; background:rgba(244,63,94,0.15); color:var(--color-failed); border:none; display:flex; align-items:center; justify-content:center; cursor:pointer;">&times;</button>
+                `;
+                container.appendChild(div);
+            }
+
+            function escapeHtml(text) {
+                if (!text) return '';
+                return String(text)
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#039;");
+            }
+
+            // Auto-slug the provider key from display name when adding
+            document.addEventListener('DOMContentLoaded', function() {
+                const nameEl = document.getElementById('api-modal-display-name');
+                const slugEl = document.getElementById('api-modal-provider-slug');
+                if (nameEl && slugEl) {
+                    nameEl.addEventListener('input', function() {
+                        if (!slugEl.readOnly) {
+                            slugEl.value = this.value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+                        }
+                    });
+                }
+                
+                // Form submit handler to serialize dynamic parameter rows into hidden field_extra input
+                const formEl = document.getElementById('api-modal-form');
+                if (formEl) {
+                    formEl.addEventListener('submit', function() {
+                        const rows = document.querySelectorAll('.extra-param-row');
+                        const extra = {};
+                        rows.forEach(row => {
+                            const key = row.querySelector('.extra-param-key').value.trim();
+                            const val = row.querySelector('.extra-param-value').value.trim();
+                            if (key !== '') {
+                                extra[key] = val;
+                            }
+                        });
+                        document.getElementById('api-modal-field-extra').value = JSON.stringify(extra);
+                    });
+                }
+            });
             </script>
+
+            <!-- ADD/EDIT API PROVIDER MODAL -->
+            <div id="api-modal-overlay" class="modal-overlay" style="align-items:flex-start; overflow-y:auto; padding: 2rem 1rem;">
+                <div class="modal-content" style="max-width:680px; width:100%; margin: auto;">
+                    <div class="panel-header" style="margin-bottom:1.25rem; display:flex; justify-content:space-between; align-items:center;">
+                        <h3 class="panel-title" id="api-modal-title" style="margin:0; display:flex; align-items:center; gap:0.5rem;">
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="width:20px;"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                            Add API Integration
+                        </h3>
+                        <button type="button" onclick="closeApiModal()" style="background:none; border:none; color:var(--text-secondary); cursor:pointer; font-size:1.5rem; font-weight:bold; line-height:1;">&times;</button>
+                    </div>
+                    <form id="api-modal-form" action="index.php?view=settings" method="POST">
+                        <input type="hidden" name="action" value="update_api_settings">
+                        <input type="hidden" name="vendor_id" value="NULL">
+                        <input type="hidden" id="api-modal-setting-id" name="setting_id" value="0">
+
+                        <!-- BASIC INFO -->
+                        <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-color); border-radius:10px; padding:1rem; margin-bottom:1rem;">
+                            <p style="font-size:0.78rem; font-weight:700; color:var(--accent-cyan); text-transform:uppercase; letter-spacing:0.05em; margin:0 0 0.75rem;">Basic Information</p>
+                            <div class="grid-cols-2">
+                                <div class="form-group">
+                                    <label class="form-label">API Display Name <span style="color:var(--color-failed)">*</span></label>
+                                    <input type="text" id="api-modal-display-name" name="api_display_name" class="form-control" placeholder="e.g. SmartPing Recharge" required>
+                                    <span style="font-size:0.72rem; color:var(--text-muted);">Human-readable name shown in dropdowns.</span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Provider Key (Slug) <span style="color:var(--color-failed)">*</span></label>
+                                    <input type="text" id="api-modal-provider-slug" name="api_provider" class="form-control" placeholder="e.g. smartping" required pattern="[a-z0-9_]+" title="Only lowercase letters, numbers and underscores">
+                                    <span style="font-size:0.72rem; color:var(--text-muted);">Unique ID used internally. Auto-filled from name. Cannot be changed after creation.</span>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">API Endpoint URL <span style="color:var(--color-failed)">*</span></label>
+                                <input type="url" id="api-modal-url" name="api_url" class="form-control" placeholder="https://api.provider.com/recharge" required>
+                            </div>
+                            <div class="grid-cols-2">
+                                <div class="form-group">
+                                    <label class="form-label">Auth Token / Secret Key <span style="color:var(--color-failed)">*</span></label>
+                                    <input type="text" id="api-modal-token" name="api_token" class="form-control" placeholder="Your API secret key" required>
+                                    <span style="font-size:0.72rem; color:var(--text-muted);">Use <code>MOCK_...</code> prefix to enable Sandbox mode.</span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Username (if required)</label>
+                                    <input type="text" id="api-modal-username" name="api_username" class="form-control" placeholder="Username (optional)">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- REQUEST CONFIG -->
+                        <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-color); border-radius:10px; padding:1rem; margin-bottom:1rem;">
+                            <p style="font-size:0.78rem; font-weight:700; color:var(--accent-purple); text-transform:uppercase; letter-spacing:0.05em; margin:0 0 0.75rem;">Request Configuration</p>
+                            <div class="grid-cols-3">
+                                <div class="form-group">
+                                    <label class="form-label">HTTP Request Method</label>
+                                    <select id="api-modal-method" name="request_method" class="form-control">
+                                        <option value="POST">POST</option>
+                                        <option value="GET">GET</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Request Format</label>
+                                    <select id="api-modal-format" name="request_format" class="form-control">
+                                        <option value="form">Form (URL-Encoded)</option>
+                                        <option value="json">JSON Payload</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Operator ID Type</label>
+                                    <select id="api-modal-operator-value-type" name="operator_value_type" class="form-control">
+                                        <option value="numeric">Numeric (company_id)</option>
+                                        <option value="string">String (operator code)</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- FIELD MAPPINGS -->
+                        <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-color); border-radius:10px; padding:1rem; margin-bottom:1rem;">
+                            <p style="font-size:0.78rem; font-weight:700; color:var(--accent-pink); text-transform:uppercase; letter-spacing:0.05em; margin:0 0 0.4rem;">Request Field Name Mappings</p>
+                            <p style="font-size:0.72rem; color:var(--text-muted); margin:0 0 0.75rem;">What parameter names does <em>this API</em> expect in the request?</p>
+                            <div class="grid-cols-2">
+                                <div class="form-group">
+                                    <label class="form-label">Auth Token field name</label>
+                                    <input type="text" id="api-modal-field-token" name="field_token" class="form-control" placeholder="api_token" value="api_token">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>api_token</code>, <code>apiToken</code>, <code>token</code></span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Mobile/Number field name</label>
+                                    <input type="text" id="api-modal-field-mobile" name="field_mobile" class="form-control" placeholder="mobile_no" value="mobile_no">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>mobile_no</code>, <code>mn</code>, <code>mobile</code></span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Operator/Circle field name</label>
+                                    <input type="text" id="api-modal-field-operator" name="field_operator" class="form-control" placeholder="company_id" value="company_id">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>company_id</code>, <code>op</code>, <code>operator</code></span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Amount field name</label>
+                                    <input type="text" id="api-modal-field-amount" name="field_amount" class="form-control" placeholder="amount" value="amount">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>amount</code>, <code>amt</code></span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Reference/Order ID field name</label>
+                                    <input type="text" id="api-modal-field-refid" name="field_refid" class="form-control" placeholder="order_id" value="order_id">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>order_id</code>, <code>reqid</code>, <code>refid</code></span>
+                                </div>
+                                <div class="form-group" style="grid-column: span 2;">
+                                    <label class="form-label" style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 0.5rem;">
+                                        <span>Extra Fixed Fields (API-Level)</span>
+                                        <button type="button" class="btn btn-cyan" onclick="addExtraParamRow('', '')" style="padding:0.25rem 0.6rem; font-size:0.72rem; height:auto; background:var(--accent-cyan); color:#000; border:none; border-radius:4px; cursor:pointer;">+ Add Param</button>
+                                    </label>
+                                    <div id="api-modal-extra-params-container" style="display:flex; flex-direction:column; gap:0.5rem; margin-bottom: 0.5rem;">
+                                        <!-- Key-value rows dynamically added here -->
+                                    </div>
+                                    <input type="hidden" id="api-modal-field-extra" name="field_extra">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">Any additional static fields this API requires in its request (e.g. <code>version</code> = <code>1.0</code>).</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- RESPONSE PARSING -->
+                        <div style="background:rgba(255,255,255,0.03); border:1px solid var(--border-color); border-radius:10px; padding:1rem; margin-bottom:1.25rem;">
+                            <p style="font-size:0.78rem; font-weight:700; color:var(--accent-cyan); text-transform:uppercase; letter-spacing:0.05em; margin:0 0 0.4rem;">Response Parsing</p>
+                            <p style="font-size:0.72rem; color:var(--text-muted); margin:0 0 0.75rem;">How does <em>this API</em> return its response?</p>
+                            <div class="grid-cols-2">
+                                <div class="form-group">
+                                    <label class="form-label">Response Format</label>
+                                    <select id="api-modal-response-format" name="response_format" class="form-control">
+                                        <option value="json">JSON</option>
+                                        <option value="xml">XML</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Status field name</label>
+                                    <input type="text" id="api-modal-response-status" name="response_status_field" class="form-control" placeholder="status" value="status">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>status</code></span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Success value(s)</label>
+                                    <input type="text" id="api-modal-response-success" name="response_success_values" class="form-control" placeholder="success,SUCCESS,1" value="success,SUCCESS">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">Comma-separated values that mean SUCCESS</span>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Failed value(s)</label>
+                                    <input type="text" id="api-modal-response-failed" name="response_failed_values" class="form-control" placeholder="failure,failed,0" value="failure,failed,FAILED">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">Comma-separated values that mean FAILED</span>
+                                </div>
+                                <div class="form-group" style="grid-column:span 2;">
+                                    <label class="form-label">Transaction ID field name</label>
+                                    <input type="text" id="api-modal-response-txid" name="response_txid_field" class="form-control" placeholder="tnx_id" value="tnx_id">
+                                    <span style="font-size:0.7rem; color:var(--text-muted);">e.g. <code>tnx_id</code>, <code>field1</code> (XML), <code>operatorid</code>. Separate multiple with commas.</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <button type="submit" class="btn btn-primary" style="width:100%; background:linear-gradient(135deg, var(--accent-cyan), var(--accent-purple)); border:none;">Save API Integration</button>
+                    </form>
+                </div>
+            </div>
+
+
 
             <footer style="margin-top: auto; padding: 20px 0; border-top: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem; color: var(--text-secondary); flex-wrap: wrap; gap: 1rem;">
                 <div>

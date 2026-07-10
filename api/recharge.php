@@ -182,8 +182,8 @@ try {
             vendor_id, product_id, recharge_number, requested_amount, deducted_amount, 
             selling_commission_percentage, commission_paid_to_vendor, 
             getting_commission_percentage, admin_commission_earned, 
-            client_txid, system_txid, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
+            client_txid, system_txid, status, api_provider
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)
     ");
     $insertTx->execute([
         $vendor['id'],
@@ -196,7 +196,8 @@ try {
         $gettingCommPct,
         $adminCommissionEarned,
         !empty($clientTxid) ? $clientTxid : null,
-        $systemTxid
+        $systemTxid,
+        $product['api_provider']
     ]);
     
     $transactionId = $db->lastInsertId();

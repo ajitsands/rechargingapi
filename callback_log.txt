@@ -1,0 +1,30 @@
+========================================================================
+  CALLBACK RECEIVED
+========================================================================
+  Timestamp  : 2026-07-09 21:01:49
+  Method     : POST
+  Remote IP  : ::1
+  Content-Type: application/json
+------------------------------------------------------------------------
+  PARSED JSON PAYLOAD:
+
+  System TX ID          : TXN20250710001
+  Client TX ID          : VENDOR_REF_123
+  Operator              : AIRTEL
+  Subscriber Number     : 9876543210
+  Face Value (₹)      : 100.00
+  Deducted Value (₹)  : 97.00
+  Status                : FAILED
+
+  FULL RAW JSON:
+{
+    "system_txid": "TXN20250710001",
+    "client_txid": "VENDOR_REF_123",
+    "operator": "AIRTEL",
+    "number": "9876543210",
+    "face_value": "100.00",
+    "deducted_value": "97.00",
+    "status": "FAILED"
+}
+========================================================================
+

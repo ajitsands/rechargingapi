@@ -11,13 +11,13 @@ class RechargeGateway {
      * @param int|null $vendorId
      * @return array Configured settings row
      */
-    public static function getSettings($vendorId = null) {
+    public static function getSettings($vendorId = null, $apiProvider = 'mrobotics') {
         $db = getDBConnection();
         
         // Try to fetch vendor-specific settings first
         if ($vendorId !== null) {
-            $stmt = $db->prepare("SELECT * FROM api_settings WHERE vendor_id = ? AND status = 'active'");
-            $stmt->execute([$vendorId]);
+            $stmt = $db->prepare("SELECT * FROM api_settings WHERE vendor_id = ? AND api_provider = ? AND status = 'active'");
+            $stmt->execute([$vendorId, $apiProvider]);
             $settings = $stmt->fetch();
             if ($settings) {
                 return $settings;
@@ -25,17 +25,31 @@ class RechargeGateway {
         }
         
         // Fallback to global settings (where vendor_id IS NULL)
-        $stmt = $db->prepare("SELECT * FROM api_settings WHERE vendor_id IS NULL AND status = 'active'");
-        $stmt->execute();
+        $stmt = $db->prepare("SELECT * FROM api_settings WHERE vendor_id IS NULL AND api_provider = ? AND status = 'active'");
+        $stmt->execute([$apiProvider]);
         $settings = $stmt->fetch();
         
         if (!$settings) {
             // Ultimate fallback in case seeder failed
-            return [
-                'api_url' => 'https://mrobotics.in/api/v1/recharge',
-                'api_token' => 'GLOBAL_MOCK_TOKEN_12345',
-                'api_username' => 'global_admin'
-            ];
+            if ($apiProvider === 'myskywallet') {
+                return [
+                    'api_url' => 'https://www.myskywallet.com/apiservice.asmx/Recharge',
+                    'api_token' => 'MOCK_SKY_WALLET_TOKEN_12345',
+                    'api_username' => 'global_sky_admin'
+                ];
+            } elseif ($apiProvider === 'ambika' || $apiProvider === 'api3') {
+                return [
+                    'api_url'      => 'https://ambikamultiservices.com/api/Recharge/DoRecharge',
+                    'api_token'    => 'MOCK_API3_TOKEN_12345',
+                    'api_username' => '',
+                ];
+            } else {
+                return [
+                    'api_url' => 'https://mrobotics.in/api/v1/recharge',
+                    'api_token' => 'GLOBAL_MOCK_TOKEN_12345',
+                    'api_username' => 'global_admin'
+                ];
+            }
         }
         
         return $settings;
@@ -52,184 +66,174 @@ class RechargeGateway {
      * @return array Standardized response array containing status, upstream_txid, and raw_response
      */
     public static function sendRequest($number, $amount, $operatorCode, $systemTxid, $vendorId = null) {
-        $settings = self::getSettings($vendorId);
+        $db = getDBConnection();
+        
+        // Resolve transaction ID from systemTxid
+        $txStmt = $db->prepare("SELECT id FROM transactions WHERE system_txid = ?");
+        $txStmt->execute([$systemTxid]);
+        $transactionId = $txStmt->fetchColumn() ?: null;
+        
+        // Fetch company_id, api_provider, extra_params, and provider_codes from products table
+        $prodStmt = $db->prepare("SELECT company_id, api_provider, extra_params, provider_codes FROM products WHERE code = ?");
+        $prodStmt->execute([$operatorCode]);
+        $productRow = $prodStmt->fetch();
+        $companyId = (int)($productRow['company_id'] ?? 1);
+        $apiProvider = $productRow['api_provider'] ?? 'mrobotics';
+        $productExtraParamsJson = $productRow['extra_params'] ?? null;
+        $productExtraParams = !empty($productExtraParamsJson) ? json_decode($productExtraParamsJson, true) : null;
+        
+        // Resolve provider-specific operator code/id from mapping if present
+        $providerCodes = !empty($productRow['provider_codes']) ? json_decode($productRow['provider_codes'], true) : [];
+        if (isset($providerCodes[$apiProvider]) && $providerCodes[$apiProvider] !== '') {
+            $mappedCode = $providerCodes[$apiProvider];
+            $companyId = is_numeric($mappedCode) ? (int)$mappedCode : $companyId;
+            $operatorCode = $mappedCode; // use as string operator code
+        }
+        
+        $settings = self::getSettings($vendorId, $apiProvider);
         
         $apiUrl = $settings['api_url'];
         $apiToken = $settings['api_token'];
         $apiUsername = $settings['api_username'];
         
-        // Resolve transaction ID from systemTxid
-        $db = getDBConnection();
-        $txStmt = $db->prepare("SELECT id FROM transactions WHERE system_txid = ?");
-        $txStmt->execute([$systemTxid]);
-        $transactionId = $txStmt->fetchColumn() ?: null;
+        // Read the extra_params config (set via admin API management panel)
+        $extraParams = !empty($settings['extra_params']) ? json_decode($settings['extra_params'], true) : null;
         
-        // Fetch company_id from products table
-        $prodStmt = $db->prepare("SELECT company_id FROM products WHERE code = ?");
-        $prodStmt->execute([$operatorCode]);
-        $companyId = (int)($prodStmt->fetchColumn() ?: 1);
-        
-        // Build MRobotics standard integration parameters (POST Spec)
-        $params = [
-            'api_token' => $apiToken,
-            'mobile_no' => $number,
-            'amount' => $amount,
-            'company_id' => $companyId,
-            'order_id' => $systemTxid,
-            'is_stv' => 'false'
-        ];
-        
-        // CHECK IF SANDBOX / MOCK MODE IS ACTIVE
-        if ($apiToken === 'GLOBAL_MOCK_TOKEN_12345' || stripos($apiToken, 'MOCK') !== false) {
-            // Simulate network latency (400ms)
-            usleep(400000);
+        // --- GENERIC HANDLER: For dynamically-configured APIs via admin panel ---
+        // This runs when extra_params is configured for ANY provider.
+        if ($extraParams) {
+            $requestMethod  = $extraParams['request_method'] ?? 'POST';
+            $requestFormat  = $extraParams['request_format'] ?? 'form';
+            $fieldToken     = $extraParams['field_token'] ?? 'api_token';
+            $fieldMobile    = $extraParams['field_mobile'] ?? 'mobile_no';
+            $fieldOperator  = $extraParams['field_operator'] ?? 'company_id';
+            $fieldAmount    = $extraParams['field_amount'] ?? 'amount';
+            $fieldRefid     = $extraParams['field_refid'] ?? 'order_id';
+            $operatorVal    = ($extraParams['operator_value_type'] ?? 'numeric') === 'string' ? $operatorCode : $companyId;
+            $responseFormat = $extraParams['response_format'] ?? 'json';
+            $statusField    = $extraParams['response_status_field'] ?? 'status';
+            $successVals    = array_map('trim', explode(',', $extraParams['response_success_values'] ?? 'success,SUCCESS'));
+            $failedVals     = array_map('trim', explode(',', $extraParams['response_failed_values'] ?? 'failure,failed,FAILED'));
+            $txidFields     = array_map('trim', explode(',', $extraParams['response_txid_field'] ?? 'tnx_id'));
             
-            $amountVal = (float)$amount;
-            
-            // Special test amounts to trigger specific states
-            if ($amountVal === 999.00 || $amountVal === 888.00 || $amountVal === 99.00) {
-                // Return Failed State
-                $mockRaw = json_encode([
-                    'balance' => 605.52,
-                    'roffer' => 0,
-                    'status' => 'failure',
-                    'recharge_date' => date('c'),
-                    'id' => rand(50000, 60000),
-                    'response' => 'Insufficient provider balance or server down',
-                    'lapu_id' => 1,
-                    'mobile_no' => $number,
-                    'amount' => $amount,
-                    'tnx_id' => null
-                ]);
-                writeAPILog($transactionId, 'upstream', $apiUrl, ['Environment' => 'Sandbox Mock'], $params, $mockRaw, 200);
-                return [
-                    'status' => 'Failed',
-                    'upstream_txid' => null,
-                    'raw_response' => $mockRaw,
-                    'message' => 'Insufficient provider balance or server down'
-                ];
-            } elseif ($amountVal === 777.00) {
-                // Return Pending State
-                $mockTxid = 'GJR' . rand(1000000000000, 9999999999999);
-                $mockRaw = json_encode([
-                    'balance' => 605.52,
-                    'roffer' => 0,
-                    'status' => 'pending',
-                    'recharge_date' => date('c'),
-                    'id' => rand(50000, 60000),
-                    'response' => 'Transaction Pending',
-                    'lapu_id' => 1,
-                    'mobile_no' => $number,
-                    'amount' => $amount,
-                    'tnx_id' => $mockTxid
-                ]);
-                writeAPILog($transactionId, 'upstream', $apiUrl, ['Environment' => 'Sandbox Mock'], $params, $mockRaw, 200);
-                return [
-                    'status' => 'Pending',
-                    'upstream_txid' => $mockTxid,
-                    'raw_response' => $mockRaw,
-                    'message' => 'Transaction Pending'
-                ];
-            } else {
-                // Return Success State
-                $mockTxid = 'GJR' . rand(1000000000000, 9999999999999);
-                $mockRaw = json_encode([
-                    'balance' => 605.52,
-                    'roffer' => 0,
-                    'status' => 'success',
-                    'recharge_date' => date('c'),
-                    'id' => rand(50000, 60000),
-                    'response' => 'Transaction Successful',
-                    'lapu_id' => 1,
-                    'mobile_no' => $number,
-                    'amount' => $amount,
-                    'tnx_id' => $mockTxid
-                ]);
-                writeAPILog($transactionId, 'upstream', $apiUrl, ['Environment' => 'Sandbox Mock'], $params, $mockRaw, 200);
-                return [
-                    'status' => 'Success',
-                    'upstream_txid' => $mockTxid,
-                    'raw_response' => $mockRaw,
-                    'message' => 'Transaction Successful'
-                ];
+            // Build the base request params
+            $reqParams = [
+                $fieldToken    => $apiToken,
+                $fieldMobile   => $number,
+                $fieldOperator => $operatorVal,
+                $fieldAmount   => $amount,
+                $fieldRefid    => $systemTxid,
+            ];
+            if (!empty($apiUsername)) {
+                $reqParams['username'] = $apiUsername;
             }
-        }
-        
-        // PRODUCTION MODE: Perform actual cURL POST request
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, $apiUrl);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30); // 30 seconds limit
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); // For localhost certificate issues
-        curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($params));
-        
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlError = curl_error($ch);
-        curl_close($ch);
-        
-        if ($response === false) {
-            // Connection failed
-            $errorMsg = "cURL connection failed: " . $curlError;
-            $errPayload = json_encode(['error' => $errorMsg]);
-            writeAPILog($transactionId, 'upstream', $apiUrl, ['HTTP_CODE' => 0, 'Error' => $curlError], $params, $errPayload, 500);
+            
+            // Merge in any extra fixed fields from config
+            $extraFixed = !empty($extraParams['field_extra']) ? json_decode($extraParams['field_extra'], true) : null;
+            if (is_array($extraFixed)) {
+                $reqParams = array_merge($reqParams, $extraFixed);
+            }
+            
+            // Merge in any product-specific extra parameters (e.g. {"is_stv": "true"})
+            if (is_array($productExtraParams)) {
+                $reqParams = array_merge($reqParams, $productExtraParams);
+            }
+            
+            // Sandbox mock: if token contains MOCK, return a simulated success
+            if (stripos($apiToken, 'MOCK') !== false) {
+                usleep(400000);
+                $mockTxid = strtoupper(substr($apiProvider, 0, 3)) . rand(100000000, 999999999);
+                $mockRaw = json_encode(['status' => 'success', 'tnx_id' => $mockTxid, 'message' => 'Mock: Recharge successful']);
+                writeAPILog($transactionId, 'upstream', $apiUrl, ['Environment' => 'Sandbox Mock - ' . $apiProvider], $reqParams, $mockRaw, 200);
+                return ['status' => 'Success', 'upstream_txid' => $mockTxid, 'raw_response' => $mockRaw, 'message' => 'Sandbox mock success'];
+            }
+            
+            // Prepare POST body and headers
+            $headers = [];
+            if ($requestFormat === 'json') {
+                $headers[] = 'Content-Type: application/json';
+                $postData = json_encode($reqParams);
+            } else {
+                $postData = http_build_query($reqParams);
+            }
+
+            // Production: cURL request (GET or POST)
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 45);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_setopt($ch, CURLOPT_USERAGENT, 'RechargeGateway/2.0');
+            
+            if (strtoupper($requestMethod) === 'GET') {
+                $requestUrl = rtrim($apiUrl, '?&') . '?' . http_build_query($reqParams);
+                curl_setopt($ch, CURLOPT_URL, $requestUrl);
+                curl_setopt($ch, CURLOPT_HTTPGET, true);
+            } else {
+                curl_setopt($ch, CURLOPT_URL, $apiUrl);
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
+                if (!empty($headers)) {
+                    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+                }
+            }
+            
+            $response  = curl_exec($ch);
+            $httpCode  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlError = curl_error($ch);
+            curl_close($ch);
+            
+            if ($response === false || $response === '') {
+                $errMsg = 'cURL failed (' . $apiProvider . '): ' . $curlError;
+                $errPayload = json_encode(['status' => 'FAILED', 'message' => $errMsg]);
+                writeAPILog($transactionId, 'upstream', $apiUrl, ['HTTP_CODE' => 0, 'Error' => $curlError], $reqParams, $errPayload, 500);
+                return ['status' => 'Pending', 'upstream_txid' => null, 'raw_response' => $errPayload, 'message' => $errMsg];
+            }
+            
+            writeAPILog($transactionId, 'upstream', $apiUrl, ['HTTP_CODE' => $httpCode], $reqParams, $response, $httpCode);
+            
+            // Parse response
+            $parsedStatus = null;
+            $parsedTxid   = null;
+            $parsedMsg    = '';
+            
+            if ($responseFormat === 'xml') {
+                $cleanXml = str_ireplace('xmlns="http://tempuri.org/"', '', $response);
+                $xml = simplexml_load_string($cleanXml) ?: simplexml_load_string($response);
+                if ($xml) {
+                    $parsedStatus = strtoupper(trim((string)($xml->{$statusField} ?? '')));
+                    foreach ($txidFields as $tf) { $parsedTxid = (string)($xml->{$tf} ?? ''); if (!empty($parsedTxid)) break; }
+                    $parsedMsg = (string)($xml->remark ?? $xml->message ?? $xml->msg ?? '');
+                }
+            } else {
+                $parsed = json_decode($response, true);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    $parsedStatus = strtoupper(trim($parsed[$statusField] ?? ''));
+                    foreach ($txidFields as $tf) { $parsedTxid = $parsed[$tf] ?? null; if (!empty($parsedTxid)) break; }
+                    $parsedMsg = $parsed['message'] ?? $parsed['msg'] ?? $parsed['remark'] ?? '';
+                }
+            }
+            
+            // Map parsed status to internal status
+            $finalStatus = 'Pending';
+            if ($parsedStatus && in_array($parsedStatus, array_map('strtoupper', $successVals))) {
+                $finalStatus = 'Success';
+            } elseif ($parsedStatus && in_array($parsedStatus, array_map('strtoupper', $failedVals))) {
+                $finalStatus = 'Failed';
+            }
+            
             return [
-                'status' => 'Pending', // Treat timeouts/disconnects as Pending to avoid double-charging
-                'upstream_txid' => null,
-                'raw_response' => $errPayload,
-                'message' => $errorMsg
+                'status'        => $finalStatus,
+                'upstream_txid' => !empty($parsedTxid) ? $parsedTxid : null,
+                'raw_response'  => $response,
+                'message'       => $parsedMsg ?: 'Status: ' . $parsedStatus,
             ];
         }
-        
-        // Log upstream roundtrip
-        writeAPILog($transactionId, 'upstream', $apiUrl, ['HTTP_CODE' => $httpCode], $params, $response, $httpCode);
-        
-        // Parse upstream response
-        $parsed = json_decode($response, true);
-        if (json_last_error() !== JSON_ERROR_NONE) {
-            // Non-JSON response (e.g. HTML error page) — treat as Failed to trigger refund
-            return [
-                'status' => 'Failed',
-                'upstream_txid' => null,
-                'raw_response' => $response,
-                'message' => 'Upstream returned invalid/non-JSON response. Funds will be refunded.'
-            ];
-        }
-        
-        // Detect API-level hard rejections
-        $hasError    = isset($parsed['error']) && ($parsed['error'] === true || $parsed['error'] === 1 || $parsed['error'] === '1');
-        $errorMsg    = $parsed['errorMessage'] ?? $parsed['error_message'] ?? $parsed['remark'] ?? $parsed['response'] ?? '';
-        
-        if ($hasError && !isset($parsed['status'])) {
-            // Hard API rejection — refund the vendor immediately
-            $rejectMsg = $errorMsg ?: 'API rejected the request (authentication/IP/limit error).';
-            return [
-                'status'       => 'Failed',
-                'upstream_txid'=> null,
-                'raw_response' => $response,
-                'message'      => $rejectMsg
-            ];
-        }
-        
-        // Standardize the response state from the 'status' field
-        $upstreamStatus = strtolower($parsed['status'] ?? 'pending');
-        $upstreamTxid   = $parsed['tnx_id'] ?? $parsed['id'] ?? $parsed['txid'] ?? $parsed['tx_id'] ?? $parsed['operator_ref'] ?? null;
-        $message        = $parsed['response'] ?? $parsed['message'] ?? $parsed['msg'] ?? $errorMsg ?? '';
-        
-        $finalStatus = 'Pending';
-        if ($upstreamStatus === 'success' || $upstreamStatus === 'completed' || $upstreamStatus === 'successfull' || $upstreamStatus === 'success/failure/pending') {
-            $finalStatus = 'Success';
-        } elseif ($upstreamStatus === 'failed' || $upstreamStatus === 'failure' || $upstreamStatus === 'fail'
-                  || $upstreamStatus === 'error' || ($hasError)) {
-            $finalStatus = 'Failed';
-        }
-        
+        // Fallback: If extraParams is not set, return configuration error
         return [
-            'status'       => $finalStatus,
-            'upstream_txid'=> $upstreamTxid,
-            'raw_response' => $response,
-            'message'      => $message
+            'status'        => 'Failed',
+            'upstream_txid' => null,
+            'raw_response'  => '[]',
+            'message'       => 'Upstream API parameter mappings are not configured in settings for provider: ' . $apiProvider,
         ];
     }
 }

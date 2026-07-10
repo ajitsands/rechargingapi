@@ -3,11 +3,20 @@
  * Database Connection & Auto-Installation Configuration
  */
 
-// Database configuration settings
-define('DB_HOST', 'localhost');
-define('DB_USER', 'root');
-define('DB_PASS', 'S@nds1@b');
-define('DB_NAME', 'recharging_db');
+// Load separate credentials file if it exists, otherwise auto-create with defaults
+if (file_exists(__DIR__ . '/db_credentials.php')) {
+    require_once __DIR__ . '/db_credentials.php';
+} else {
+    $defaultCreds = "<?php\n"
+                  . "// Database Configuration Credentials\n"
+                  . "// Safe to keep on server, do NOT overwrite this file on the server once configured.\n\n"
+                  . "define('DB_HOST', 'localhost');\n"
+                  . "define('DB_USER', 'root');\n"
+                  . "define('DB_PASS', 'S@nds1@b');\n"
+                  . "define('DB_NAME', 'recharging_db');\n";
+    file_put_contents(__DIR__ . '/db_credentials.php', $defaultCreds);
+    require_once __DIR__ . '/db_credentials.php';
+}
 
 // Secure Session Start if not already started
 if (session_status() === PHP_SESSION_NONE) {
@@ -50,6 +59,71 @@ function getDBConnection()
         // Auto-run schema installer if tables do not exist
         checkAndInstallSchema($pdo);
 
+        // Self-healing database migration: Alter products to add api_provider if not exists
+        try {
+            $pdo->exec("ALTER TABLE products ADD COLUMN api_provider VARCHAR(50) NOT NULL DEFAULT 'mrobotics'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Alter api_settings to add api_provider if not exists
+        try {
+            $pdo->exec("ALTER TABLE api_settings ADD COLUMN api_provider VARCHAR(50) NOT NULL DEFAULT 'mrobotics'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Alter api_settings to add api_display_name if not exists
+        try {
+            $pdo->exec("ALTER TABLE api_settings ADD COLUMN api_display_name VARCHAR(100) NULL AFTER api_provider");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+        
+        // Self-healing database migration: Alter api_settings to add extra_params if not exists
+        try {
+            $pdo->exec("ALTER TABLE api_settings ADD COLUMN extra_params TEXT NULL AFTER api_username");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Drop unique constraint on vendor_id in api_settings and add composite unique constraint
+        try {
+            // Add composite unique key first (so foreign key constraint is satisfied)
+            $pdo->exec("ALTER TABLE api_settings ADD UNIQUE KEY uq_vendor_provider (vendor_id, api_provider)");
+        } catch (Exception $e) {
+            // Unique key might already exist, ignore
+        }
+        try {
+            // Now drop the old single-column unique index safely
+            $pdo->exec("ALTER TABLE api_settings DROP INDEX vendor_id");
+        } catch (Exception $e) {
+            // Index might have already been dropped or named differently, ignore
+        }
+
+        // Self-healing database migration: Alter transactions to add api_provider if not exists
+        try {
+            $pdo->exec("ALTER TABLE transactions ADD COLUMN api_provider VARCHAR(50) NULL AFTER product_id");
+            // Backfill existing rows with current product routing
+            $pdo->exec("UPDATE transactions SET api_provider = (SELECT api_provider FROM products WHERE products.id = transactions.product_id) WHERE api_provider IS NULL");
+        } catch (Exception $e) {
+            // Column already exists or update failed, ignore
+        }
+
+        // Self-healing database migration: Clean up duplicate global api_settings (keeping lowest id)
+        try {
+            $pdo->exec("
+                DELETE a1 FROM api_settings a1
+                INNER JOIN api_settings a2 
+                ON a1.api_provider = a2.api_provider 
+                AND a1.vendor_id IS NULL 
+                AND a2.vendor_id IS NULL
+                AND a1.id > a2.id
+            ");
+        } catch (Exception $e) {
+            // Ignore
+        }
+
         // Self-healing database migration: Auto-create api_logs table if it does not exist
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS api_logs (
@@ -76,6 +150,20 @@ function getDBConnection()
         // Self-healing database migration: Alter products to add status if not exists
         try {
             $pdo->exec("ALTER TABLE products ADD COLUMN status ENUM('active', 'inactive') DEFAULT 'active'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Alter products to add extra_params if not exists
+        try {
+            $pdo->exec("ALTER TABLE products ADD COLUMN extra_params TEXT NULL COMMENT 'JSON: product-specific extra request parameters'");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Alter products to add provider_codes if not exists
+        try {
+            $pdo->exec("ALTER TABLE products ADD COLUMN provider_codes TEXT NULL COMMENT 'JSON mapping of api_provider => operator code'");
         } catch (Exception $e) {
             // Column already exists, ignore
         }
@@ -191,6 +279,29 @@ function getDBConnection()
             ('owner_due_day_of_month', '10')
         ");
 
+        // Self-healing database migration: Alter vendors table to add callback_url column if not exists
+        try {
+            $pdo->exec("ALTER TABLE vendors ADD COLUMN callback_url VARCHAR(255) NULL AFTER logo");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Create transaction_status_events table
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS transaction_status_events (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                transaction_id INT NOT NULL,
+                old_status VARCHAR(20) NOT NULL,
+                new_status VARCHAR(20) NOT NULL,
+                changed_by VARCHAR(50) NOT NULL DEFAULT 'Admin',
+                remark VARCHAR(255) NULL,
+                callback_status VARCHAR(50) DEFAULT 'Not Sent',
+                callback_response TEXT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB;
+        ");
+
         return $pdo;
     } catch (PDOException $e) {
         header('Content-Type: application/json; charset=utf-8');
@@ -266,10 +377,24 @@ function checkAndInstallSchema($pdo)
     $adminStmt = $pdo->prepare("INSERT INTO admins (username, password_hash) VALUES (?, ?) ON DUPLICATE KEY UPDATE username=username");
     $adminStmt->execute([$adminUser, $adminPassHash]);
 
-    // Seed default global API settings (default settings for MRobotics)
-    $apiStmt = $pdo->prepare("INSERT INTO api_settings (vendor_id, api_url, api_token, api_username) VALUES (NULL, 'https://mrobotics.in/api/recharge', 'GLOBAL_MOCK_TOKEN_12345', 'global_admin') ON DUPLICATE KEY UPDATE api_url=api_url");
-    $apiStmt->execute();
+    // Seed default global API settings (default settings for MRobotics, My Sky Wallet, and API 3)
+    // Self-healing: add api_display_name column if not exists
+    try {
+        $pdo->exec("ALTER TABLE api_settings ADD COLUMN api_display_name VARCHAR(100) NULL AFTER api_provider");
+    } catch (Exception $e) {
+        // Column already exists, ignore
+    }
+    
+    // Self-healing: add extra_params column if not exists
+    try {
+        $pdo->exec("ALTER TABLE api_settings ADD COLUMN extra_params TEXT NULL AFTER api_username");
+    } catch (Exception $e) {
+        // Column already exists, ignore
+    }
+    
+    // Database tables auto-installed successfully
 }
+
 
 /**
  * Write a request-response round-trip log to api_logs table
