@@ -135,10 +135,13 @@ if (!$vendor) {
 }
 
 // 3.2. IP Whitelist Validation
+$ipMatched = false;
 if (!empty($vendor['allowed_ips'])) {
     $clientIp = getClientIP();
     $allowedIps = array_map('trim', explode(',', $vendor['allowed_ips']));
-    if (!in_array($clientIp, $allowedIps)) {
+    if (in_array($clientIp, $allowedIps)) {
+        $ipMatched = true;
+    } else {
         sendAPIResponse(403, [
             'status' => 'failed',
             'message' => "Unauthorized request IP address: {$clientIp}"
@@ -146,8 +149,8 @@ if (!empty($vendor['allowed_ips'])) {
     }
 }
 
-// 3.3. Domain Whitelist Validation
-if (!empty($vendor['allowed_domains'])) {
+// 3.3. Domain Whitelist Validation (bypassed if IP is already verified)
+if (!$ipMatched && !empty($vendor['allowed_domains'])) {
     $clientDomain = getClientDomain();
     $allowedDomains = array_map('trim', explode(',', strtolower($vendor['allowed_domains'])));
     
