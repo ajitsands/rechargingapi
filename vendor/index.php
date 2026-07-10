@@ -76,14 +76,16 @@ if ($action === 'change_vendor_password' && Auth::isVendorLoggedIn()) {
     $newPass = $_POST['new_password'] ?? '';
     $confirmPass = $_POST['confirm_password'] ?? '';
     $callbackUrl = trim($_POST['callback_url'] ?? '');
+    $allowedIps = trim($_POST['allowed_ips'] ?? '');
+    $allowedDomains = trim($_POST['allowed_domains'] ?? '');
 
-    // 1. Update Callback URL (always allowed)
+    // 1. Update Callback URL and Whitelists (always allowed)
     try {
-        $upd = $db->prepare("UPDATE vendors SET callback_url = ? WHERE id = ?");
-        $upd->execute([$callbackUrl, $vendorId]);
+        $upd = $db->prepare("UPDATE vendors SET callback_url = ?, allowed_ips = ?, allowed_domains = ? WHERE id = ?");
+        $upd->execute([$callbackUrl, $allowedIps, $allowedDomains, $vendorId]);
         $successMsg = 'Profile settings updated successfully!';
     } catch (Exception $e) {
-        $errorMsg = 'Error updating callback URL: ' . $e->getMessage();
+        $errorMsg = 'Error updating profile settings: ' . $e->getMessage();
     }
 
     // 2. Update password if requested
@@ -1628,6 +1630,18 @@ fetch(apiUrl, {
                     <label class="form-label">Callback URL</label>
                     <input type="url" name="callback_url" class="form-control" placeholder="e.g. https://yourdomain.com/callback" value="<?php echo htmlspecialchars($vendor['callback_url'] ?? ''); ?>">
                     <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">JSON notifications will be posted here on status updates.</span>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label">Authorized IP Addresses</label>
+                    <input type="text" name="allowed_ips" class="form-control" placeholder="e.g. 12.34.56.78, 90.12.34.56 (comma-separated, leave blank for unrestricted)" value="<?php echo htmlspecialchars($vendor['allowed_ips'] ?? ''); ?>">
+                    <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Whitelisted caller IPs. Requests from other IPs will be rejected.</span>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label">Authorized Domains (CORS/Origin)</label>
+                    <input type="text" name="allowed_domains" class="form-control" placeholder="e.g. domain.com, *.domain.com (comma-separated, leave blank for unrestricted)" value="<?php echo htmlspecialchars($vendor['allowed_domains'] ?? ''); ?>">
+                    <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; display: block;">Whitelisted request domains (supports wildcards like *.domain.com).</span>
                 </div>
                 
                 <div style="border-top:1px dashed var(--border-color); margin:1.25rem 0; padding-top:1rem;">
