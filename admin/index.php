@@ -1555,10 +1555,10 @@ if (Auth::isAdminLoggedIn()) {
                     </h1>
                 </div>
                 <div class="header-actions">
-                    <div class="wallet-badge-card" style="background: rgba(139, 92, 246, 0.12); border-color: rgba(139, 92, 246, 0.35); box-shadow: 0 0 15px rgba(139, 92, 246, 0.08); cursor: pointer;" onclick="openAdminWalletModal()" title="Manage Admin Own Wallet & Audit Ledger">
-                        <span class="wallet-badge-label" style="color: #a78bfa;">Admin Main Wallet</span>
-                        <span class="wallet-badge-value" style="color: #c4b5fd;">₹<?php echo number_format($adminWalletBalance, 2); ?></span>
-                        <button type="button" class="btn btn-sm btn-cyan" style="margin-left: 0.35rem; padding: 0.2rem 0.55rem; font-size: 0.72rem; border-radius: 6px; font-weight: 600;">Manage</button>
+                    <div class="wallet-badge-card admin-wallet-card" style="cursor: pointer;" onclick="openAdminWalletModal()" title="Manage Admin Own Wallet & Audit Ledger">
+                        <span class="wallet-badge-label admin-wallet-label">Admin Main Wallet</span>
+                        <span class="wallet-badge-value admin-wallet-value">₹<?php echo number_format($adminWalletBalance, 2); ?></span>
+                        <button type="button" class="btn btn-sm btn-cyan" style="margin-left: 0.35rem; padding: 0.2rem 0.55rem; font-size: 0.72rem; border-radius: 6px; font-weight: 700;">Manage</button>
                     </div>
 
                     <div class="wallet-badge-card" style="<?php echo $totalSoftwareRentDue > 0 ? 'background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.25); box-shadow: 0 0 15px rgba(244, 63, 94, 0.05);' : 'background: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.25); box-shadow: 0 0 15px rgba(16, 185, 129, 0.05);'; ?>">

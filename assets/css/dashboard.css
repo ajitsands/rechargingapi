@@ -293,6 +293,12 @@ body {
     box-shadow: 0 0 15px rgba(139, 92, 246, 0.1);
 }
 
+.admin-wallet-card {
+    background: rgba(124, 58, 237, 0.15);
+    border: 1px solid rgba(124, 58, 237, 0.4);
+    box-shadow: 0 0 15px rgba(124, 58, 237, 0.12);
+}
+
 .wallet-badge-label {
     font-size: 0.75rem;
     text-transform: uppercase;
@@ -301,9 +307,19 @@ body {
     letter-spacing: 0.5px;
 }
 
+.admin-wallet-label {
+    color: #6d28d9;
+    font-weight: 700;
+}
+
 .wallet-badge-value {
     font-family: var(--font-heading);
     font-size: 1.1rem;
+    font-weight: 800;
+}
+
+.admin-wallet-value {
+    color: #4c1d95;
     font-weight: 800;
 }
 
@@ -884,6 +900,21 @@ html.light-theme .doc-url {
 html.light-theme .wallet-badge-card {
     background: rgba(139, 92, 246, 0.05);
     box-shadow: 0 0 10px rgba(139, 92, 246, 0.03);
+}
+
+html.light-theme .admin-wallet-card {
+    background: rgba(124, 58, 237, 0.12);
+    border: 1px solid rgba(124, 58, 237, 0.35);
+}
+
+html.light-theme .admin-wallet-label {
+    color: #5b21b6;
+    font-weight: 800;
+}
+
+html.light-theme .admin-wallet-value {
+    color: #3b0764;
+    font-weight: 800;
 }
 
 html.light-theme .stat-icon {
