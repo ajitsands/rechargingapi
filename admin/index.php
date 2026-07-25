@@ -1793,8 +1793,65 @@ if (Auth::isAdminLoggedIn()) {
 
                 <!-- ADMIN MAIN WALLET MODAL -->
                 <div class="modal-overlay" id="admin-wallet-modal">
-                    <div class="modal-content" style="max-width: 850px; width: 95%;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
+                    <style>
+                    #admin-wallet-modal .modal-content {
+                        background: rgba(24, 31, 56, 0.98) !important;
+                        border: 1px solid rgba(255, 255, 255, 0.15) !important;
+                    }
+                    html.light-theme #admin-wallet-modal .modal-content {
+                        background: rgba(255, 255, 255, 0.98) !important;
+                        border: 1px solid rgba(0, 0, 0, 0.12) !important;
+                    }
+                    #admin-ledger-table th {
+                        color: var(--text-primary) !important;
+                    }
+                    #admin-wallet-modal .dataTables_info,
+                    #admin-wallet-modal .dataTables_paginate,
+                    #admin-wallet-modal .dataTables_length,
+                    #admin-wallet-modal .dataTables_filter {
+                        color: var(--text-secondary) !important;
+                        font-size: 0.85rem;
+                        margin-top: 0.75rem;
+                        margin-bottom: 0.5rem;
+                    }
+                    #admin-wallet-modal .dataTables_filter input {
+                        background: rgba(0,0,0,0.2) !important;
+                        border: 1px solid var(--border-color) !important;
+                        color: var(--text-primary) !important;
+                        border-radius: 8px !important;
+                        padding: 0.35rem 0.65rem !important;
+                        outline: none !important;
+                        margin-left: 0.5rem;
+                    }
+                    #admin-wallet-modal .dataTables_length select {
+                        background: rgba(0,0,0,0.2) !important;
+                        border: 1px solid var(--border-color) !important;
+                        color: var(--text-primary) !important;
+                        border-radius: 8px !important;
+                        padding: 0.35rem 0.5rem !important;
+                        margin: 0 0.4rem;
+                    }
+                    #admin-wallet-modal .paginate_button {
+                        color: var(--text-primary) !important;
+                        border: 1px solid var(--border-color) !important;
+                        background: rgba(255, 255, 255, 0.03) !important;
+                        border-radius: 6px !important;
+                        padding: 0.25rem 0.6rem !important;
+                        margin: 0 0.15rem !important;
+                        cursor: pointer !important;
+                    }
+                    #admin-wallet-modal .paginate_button.current {
+                        color: #ffffff !important;
+                        background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan)) !important;
+                        border-color: transparent !important;
+                    }
+                    #admin-wallet-modal .paginate_button:hover {
+                        background: var(--bg-card-hover) !important;
+                        color: #ffffff !important;
+                    }
+                    </style>
+                    <div class="modal-content" style="max-width: 1250px; width: 95%; height: 88vh; display: flex; flex-direction: column; padding: 1.75rem;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem; flex-shrink: 0;">
                             <h3 class="modal-title" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;">
                                 <span>👛</span> Admin Main Wallet Management
                             </h3>
@@ -1802,73 +1859,77 @@ if (Auth::isAdminLoggedIn()) {
                         </div>
 
                         <!-- Current Balance Box -->
-                        <div style="background: linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(99, 102, 241, 0.12)); border: 1px solid rgba(139, 92, 246, 0.4); padding: 1.25rem; border-radius: 12px; margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                        <div style="background: linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(99, 102, 241, 0.12)); border: 1px solid rgba(139, 92, 246, 0.4); padding: 1rem 1.25rem; border-radius: 12px; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; flex-shrink: 0;">
                             <div>
                                 <div style="font-size: 0.78rem; text-transform: uppercase; font-weight: 700; color: #a78bfa; letter-spacing: 0.5px;">Current Admin Main Wallet Balance</div>
-                                <div style="font-size: 2.1rem; font-weight: 800; color: #ffffff; margin-top: 0.2rem; font-family: var(--font-heading);">₹<?php echo number_format($adminWalletBalance, 2); ?></div>
+                                <div style="font-size: 2rem; font-weight: 800; color: #ffffff; margin-top: 0.15rem; font-family: var(--font-heading);">₹<?php echo number_format($adminWalletBalance, 2); ?></div>
                             </div>
-                            <button type="button" class="btn btn-cyan" onclick="toggleAdminFundForm()" id="btn-toggle-admin-form" style="padding: 0.6rem 1.25rem; font-weight: 700;">+ Add / Return Funds</button>
+                            <button type="button" class="btn btn-cyan" onclick="toggleAdminFundForm()" id="btn-toggle-admin-form" style="padding: 0.55rem 1.2rem; font-weight: 700;">+ Add / Return Funds</button>
                         </div>
 
                         <!-- Add/Return Funds Form (Collapsible) -->
-                        <div id="admin-fund-form-container" style="display: none; background: rgba(0, 0, 0, 0.2); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 12px; padding: 1.25rem; margin-bottom: 1.5rem;">
-                            <h4 style="margin-top: 0; margin-bottom: 1rem; font-size: 1rem; color: var(--accent-cyan); display: flex; align-items: center; gap: 0.4rem;">
+                        <div id="admin-fund-form-container" style="display: none; background: rgba(0, 0, 0, 0.2); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 12px; padding: 1.1rem; margin-bottom: 1rem; flex-shrink: 0;">
+                            <h4 style="margin-top: 0; margin-bottom: 0.85rem; font-size: 0.95rem; color: var(--accent-cyan); display: flex; align-items: center; gap: 0.4rem;">
                                 <span>💳</span> Direct Admin Main Wallet Transaction
                             </h4>
                             <form action="index.php?view=dashboard" method="POST">
                                 <input type="hidden" name="action" value="admin_fund_own_wallet">
                                 <div class="grid-cols-2">
-                                    <div class="form-group">
+                                    <div class="form-group" style="margin-bottom: 0.75rem;">
                                         <label class="form-label">Action Type</label>
                                         <select name="type" class="form-control" style="font-weight: 600;">
                                             <option value="Credit">Credit (Add Capital / Deposit to Admin Wallet)</option>
                                             <option value="Debit">Debit (Withdraw / Return Funds from Admin Wallet)</option>
                                         </select>
                                     </div>
-                                    <div class="form-group">
+                                    <div class="form-group" style="margin-bottom: 0.75rem;">
                                         <label class="form-label">Amount (₹)</label>
                                         <input type="number" step="0.01" min="0.01" name="amount" class="form-control" placeholder="5000.00" required style="font-weight: 700;">
                                     </div>
                                 </div>
-                                <div class="form-group">
+                                <div class="form-group" style="margin-bottom: 0.75rem;">
                                     <label class="form-label">Transaction Remarks / Reason</label>
                                     <input type="text" name="remarks" class="form-control" placeholder="e.g. Added capital via Bank Deposit / Self investment">
                                 </div>
-                                <div style="display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 1rem;">
+                                <div style="display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.75rem;">
                                     <button type="button" class="btn" onclick="toggleAdminFundForm()">Cancel</button>
                                     <button type="submit" class="btn btn-cyan" style="font-weight: 700;">Submit Wallet Transaction</button>
                                 </div>
                             </form>
                         </div>
 
-                        <!-- Admin Wallet Ledger Table -->
-                        <div>
-                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                        <!-- Admin Wallet Ledger Table Container -->
+                        <div style="flex: 1; display: flex; flex-direction: column; overflow: hidden; min-height: 0;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem; flex-shrink: 0;">
                                 <h4 style="margin: 0; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent-cyan); font-weight: 700;">Admin Wallet Audit Ledger</h4>
                                 <button type="button" class="btn btn-sm" onclick="fetchAdminLedger()" style="padding: 0.25rem 0.65rem; font-size: 0.78rem;">🔄 Refresh Ledger</button>
                             </div>
-                            <div style="max-height: 350px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; background: rgba(0,0,0,0.15);">
-                                <table class="table" style="margin: 0; font-size: 0.83rem;">
-                                    <thead>
-                                        <tr style="background: rgba(0,0,0,0.4); position: sticky; top: 0; z-index: 2;">
-                                            <th style="padding: 0.6rem 0.8rem;">#</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Date & Time</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Type</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Amount (₹)</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Before (₹)</th>
-                                            <th style="padding: 0.6rem 0.8rem;">After (₹)</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Vendor Partner</th>
-                                            <th style="padding: 0.6rem 0.8rem;">Description</th>
+                            <div style="flex: 1; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 12px; background: rgba(255, 255, 255, 0.04); padding: 0.75rem;">
+                                <table class="custom-table" id="admin-ledger-table" style="width: 100%; margin: 0; min-width: 900px; border: none;">
+                                    <thead style="position: sticky; top: 0; background: var(--bg-sidebar); z-index: 1; box-shadow: 0 1px 0 var(--border-color);">
+                                        <tr>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;"># ID</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Date & Time</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Type</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">Amount (₹)</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">Before (₹)</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase; text-align: right;">After (₹)</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Vendor Partner</th>
+                                            <th style="padding: 0.85rem; font-size: 0.8rem; text-transform: uppercase;">Description</th>
                                         </tr>
                                     </thead>
                                     <tbody id="admin-ledger-tbody">
-                                        <tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-muted);"><span class="ledger-loader"></span> Loading Admin Wallet Ledger...</td></tr>
+                                        <tr>
+                                            <td colspan="8" style="text-align: center; padding: 3rem; color: var(--text-muted);">
+                                                <div class="ledger-loader"></div> Loading Admin Wallet Audit Ledger...
+                                            </td>
+                                        </tr>
                                     </tbody>
                                 </table>
                             </div>
                         </div>
 
-                        <div class="modal-footer" style="margin-top: 1.25rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem;">
+                        <div class="modal-footer" style="margin-top: 0.85rem; border-top: 1px solid var(--border-color); padding-top: 0.65rem; flex-shrink: 0;">
                             <button type="button" class="btn" onclick="closeAdminWalletModal()" style="font-weight: 600;">Close</button>
                         </div>
                     </div>
@@ -2274,46 +2335,109 @@ if (Auth::isAdminLoggedIn()) {
                         if (btn) btn.innerText = '+ Add / Return Funds';
                     }
                 }
+                let adminLedgerLogs = [];
+
+                function escapeAdminHtml(str) {
+                    if (!str) return '';
+                    return String(str)
+                        .replace(/&/g, "&amp;")
+                        .replace(/</g, "&lt;")
+                        .replace(/>/g, "&gt;")
+                        .replace(/"/g, "&quot;")
+                        .replace(/'/g, "&#039;");
+                }
+
                 function fetchAdminLedger() {
+                    if (typeof $.fn !== 'undefined' && $.fn.DataTable && $.fn.DataTable.isDataTable('#admin-ledger-table')) {
+                        $('#admin-ledger-table').DataTable().destroy();
+                    }
+                    
                     const tbody = document.getElementById('admin-ledger-tbody');
-                    if (!tbody) return;
-                    tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-muted);"><span class="ledger-loader"></span> Loading Admin Wallet Ledger...</td></tr>';
+                    if (tbody) {
+                        tbody.innerHTML = `
+                            <tr>
+                                <td colspan="8" style="text-align: center; padding: 3rem; color: var(--text-muted);">
+                                    <div class="ledger-loader"></div> Loading Admin Wallet Audit Ledger...
+                                </td>
+                            </tr>
+                        `;
+                    }
                     
                     fetch('index.php?action=get_admin_ledger')
                         .then(res => res.json())
                         .then(data => {
-                            if (!data.success) {
-                                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: #f43f5e;">Error loading ledger: ' + (data.error || 'Unknown error') + '</td></tr>';
+                            if (typeof $.fn !== 'undefined' && $.fn.DataTable && $.fn.DataTable.isDataTable('#admin-ledger-table')) {
+                                $('#admin-ledger-table').DataTable().destroy();
+                            }
+                            
+                            if (!tbody) return;
+                            tbody.innerHTML = '';
+                            
+                            if (!data.success || !data.logs || data.logs.length === 0) {
+                                tbody.innerHTML = `
+                                    <tr>
+                                        <td colspan="8" style="text-align: center; padding: 3rem; color: var(--text-muted);">
+                                            ${data.error ? 'Error loading ledger: ' + escapeAdminHtml(data.error) : 'No admin wallet activity logged yet.'}
+                                        </td>
+                                    </tr>
+                                `;
                                 return;
                             }
-                            if (!data.logs || data.logs.length === 0) {
-                                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: var(--text-muted);">No wallet activity logged yet.</td></tr>';
-                                return;
-                            }
+                            
+                            adminLedgerLogs = data.logs;
                             let html = '';
-                            data.logs.forEach(log => {
+                            adminLedgerLogs.forEach(log => {
                                 let badgeStyle = 'background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3);';
                                 if (log.type === 'Debit' || log.type === 'Transfer_Out') {
                                     badgeStyle = 'background: rgba(244, 63, 94, 0.15); color: #f43f5e; border: 1px solid rgba(244, 63, 94, 0.3);';
+                                } else if (log.type === 'Transfer_In') {
+                                    badgeStyle = 'background: rgba(6, 182, 212, 0.15); color: var(--accent-cyan); border: 1px solid rgba(6, 182, 212, 0.3);';
                                 }
                                 
-                                let amountPrefix = (log.type === 'Credit' || log.type === 'Transfer_In') ? '+' : '-';
+                                let amountPrefix = (log.type === 'Credit' || log.type === 'Transfer_In') ? '+₹' : '-₹';
+                                let amountColor = (log.type === 'Credit' || log.type === 'Transfer_In') ? 'var(--color-success)' : 'var(--color-failed)';
+                                let amountVal = Math.abs(parseFloat(log.amount)).toFixed(2);
                                 
-                                html += `<tr>
-                                    <td style="padding: 0.5rem 0.8rem; font-weight: 600;">#${log.id}</td>
-                                    <td style="padding: 0.5rem 0.8rem; white-space: nowrap; font-size: 0.78rem;">${log.date_formatted}</td>
-                                    <td style="padding: 0.5rem 0.8rem;"><span class="badge" style="${badgeStyle} font-size: 0.72rem;">${log.type}</span></td>
-                                    <td style="padding: 0.5rem 0.8rem; font-weight: 700;">${amountPrefix}₹${log.amount_formatted}</td>
-                                    <td style="padding: 0.5rem 0.8rem;">₹${log.balance_before_formatted}</td>
-                                    <td style="padding: 0.5rem 0.8rem;">₹${log.balance_after_formatted}</td>
-                                    <td style="padding: 0.5rem 0.8rem; font-weight: 600;">${log.vendor_name ? log.vendor_name : '-'}</td>
-                                    <td style="padding: 0.5rem 0.8rem;">${log.description}</td>
+                                html += `<tr style="border-bottom: 1px solid rgba(255, 255, 255, 0.04);">
+                                    <td style="color: var(--text-secondary); font-size: 0.85rem; padding: 0.85rem; font-weight: 600;">#${log.id}</td>
+                                    <td style="color: var(--text-secondary); font-size: 0.85rem; padding: 0.85rem; white-space: nowrap;">${log.date_formatted}</td>
+                                    <td style="padding: 0.85rem;"><span class="badge" style="${badgeStyle}">${log.type}</span></td>
+                                    <td style="padding: 0.85rem; text-align: right; font-family: monospace; font-weight: 700; color: ${amountColor}; font-size: 0.85rem;">${amountPrefix}${amountVal}</td>
+                                    <td style="padding: 0.85rem; text-align: right; font-family: monospace; font-size: 0.85rem; color: var(--text-secondary);">₹${parseFloat(log.balance_before).toFixed(2)}</td>
+                                    <td style="padding: 0.85rem; text-align: right; font-family: monospace; font-weight: 700; color: var(--accent-cyan); font-size: 0.85rem;">₹${parseFloat(log.balance_after).toFixed(2)}</td>
+                                    <td style="padding: 0.85rem; font-weight: 600; font-size: 0.85rem;">${log.vendor_name ? escapeAdminHtml(log.vendor_name) : '-'}</td>
+                                    <td style="padding: 0.85rem; font-weight: 500; font-size: 0.85rem; max-width: 320px; white-space: normal; word-break: break-word;">${escapeAdminHtml(log.description)}</td>
                                 </tr>`;
                             });
                             tbody.innerHTML = html;
+                            
+                            // Initialize DataTables for Admin Ledger Table
+                            if (typeof $.fn !== 'undefined' && $.fn.DataTable) {
+                                $('#admin-ledger-table').DataTable({
+                                    "order": [[0, "desc"]],
+                                    "pageLength": 10,
+                                    "lengthMenu": [5, 10, 25, 50, 100],
+                                    "language": {
+                                        "emptyTable": "No admin wallet entries found.",
+                                        "info": "Showing _START_ to _END_ of _TOTAL_ entries",
+                                        "paginate": { "first": "«", "previous": "‹", "next": "›", "last": "»" }
+                                    }
+                                });
+                            }
                         })
                         .catch(err => {
-                            tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: #f43f5e;">Failed to fetch ledger logs.</td></tr>';
+                            if (typeof $.fn !== 'undefined' && $.fn.DataTable && $.fn.DataTable.isDataTable('#admin-ledger-table')) {
+                                $('#admin-ledger-table').DataTable().destroy();
+                            }
+                            if (tbody) {
+                                tbody.innerHTML = `
+                                    <tr>
+                                        <td colspan="8" style="text-align: center; padding: 3rem; color: var(--color-failed); font-weight: 600;">
+                                            Failed to load admin wallet audit ledger.
+                                        </td>
+                                    </tr>
+                                `;
+                            }
                         });
                 }
                 
