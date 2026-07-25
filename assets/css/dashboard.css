@@ -913,8 +913,28 @@ html.light-theme .admin-wallet-label {
 }
 
 html.light-theme .admin-wallet-value {
-    color: #3b0764;
+    color: #2e1065;
     font-weight: 800;
+}
+
+html.light-theme .admin-balance-box {
+    background: linear-gradient(135deg, rgba(124, 58, 237, 0.15), rgba(99, 102, 241, 0.1)) !important;
+    border: 1px solid rgba(124, 58, 237, 0.35) !important;
+}
+
+html.light-theme .admin-balance-label {
+    color: #5b21b6 !important;
+    font-weight: 800 !important;
+}
+
+html.light-theme .admin-balance-amount {
+    color: #2e1065 !important;
+    font-weight: 800 !important;
+}
+
+html.light-theme .fund-admin-info {
+    color: #4c1d95 !important;
+    background: rgba(124, 58, 237, 0.12) !important;
 }
 
 html.light-theme .stat-icon {

@@ -1751,7 +1751,7 @@ if (Auth::isAdminLoggedIn()) {
                 <div class="modal-overlay" id="fund-modal">
                     <div class="modal-content">
                         <h3 class="modal-title">Fund Vendor Wallet</h3>
-                        <div style="background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.25); padding: 0.6rem 0.85rem; border-radius: 8px; margin-bottom: 1.25rem; font-size: 0.82rem; color: #c4b5fd;">
+                        <div class="fund-admin-info" style="background: rgba(139, 92, 246, 0.12); border: 1px solid rgba(139, 92, 246, 0.3); padding: 0.6rem 0.85rem; border-radius: 8px; margin-bottom: 1.25rem; font-size: 0.82rem; color: #a78bfa;">
                             ℹ️ <strong>Admin Main Wallet Balance:</strong> ₹<?php echo number_format($adminWalletBalance, 2); ?>
                             <div style="font-size: 0.76rem; opacity: 0.85; margin-top: 0.2rem;">Crediting a vendor will deduct from Admin Main Wallet. Debiting a vendor will return funds to Admin Main Wallet.</div>
                         </div>
@@ -1859,10 +1859,10 @@ if (Auth::isAdminLoggedIn()) {
                         </div>
 
                         <!-- Current Balance Box -->
-                        <div style="background: linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(99, 102, 241, 0.12)); border: 1px solid rgba(139, 92, 246, 0.4); padding: 1rem 1.25rem; border-radius: 12px; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; flex-shrink: 0;">
+                        <div class="admin-balance-box" style="background: linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(99, 102, 241, 0.12)); border: 1px solid rgba(139, 92, 246, 0.4); padding: 1rem 1.25rem; border-radius: 12px; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; flex-shrink: 0;">
                             <div>
-                                <div style="font-size: 0.78rem; text-transform: uppercase; font-weight: 700; color: #a78bfa; letter-spacing: 0.5px;">Current Admin Main Wallet Balance</div>
-                                <div style="font-size: 2rem; font-weight: 800; color: #ffffff; margin-top: 0.15rem; font-family: var(--font-heading);">₹<?php echo number_format($adminWalletBalance, 2); ?></div>
+                                <div class="admin-balance-label" style="font-size: 0.78rem; text-transform: uppercase; font-weight: 700; color: #a78bfa; letter-spacing: 0.5px;">Current Admin Main Wallet Balance</div>
+                                <div class="admin-balance-amount" style="font-size: 2.2rem; font-weight: 800; color: #ffffff; margin-top: 0.15rem; font-family: var(--font-heading);">₹<?php echo number_format($adminWalletBalance, 2); ?></div>
                             </div>
                             <button type="button" class="btn btn-cyan" onclick="toggleAdminFundForm()" id="btn-toggle-admin-form" style="padding: 0.55rem 1.2rem; font-weight: 700;">+ Add / Return Funds</button>
                         </div>
