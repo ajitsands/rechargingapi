@@ -113,7 +113,12 @@ class RechargeGateway {
             $responseFormat = $extraParams['response_format'] ?? 'json';
             $statusField    = $extraParams['response_status_field'] ?? 'status';
             $successVals    = array_map('trim', explode(',', $extraParams['response_success_values'] ?? 'success,SUCCESS'));
-            $failedVals     = array_map('trim', explode(',', $extraParams['response_failed_values'] ?? 'failure,failed,FAILED'));
+            // Always include REFUND as a failed value (e.g. .NET ASMX APIs like cyberretailer)
+            $configuredFailed = $extraParams['response_failed_values'] ?? 'failure,failed,FAILED';
+            $failedVals     = array_map('trim', explode(',', $configuredFailed));
+            if (!in_array('REFUND', array_map('strtoupper', $failedVals))) {
+                $failedVals[] = 'REFUND';
+            }
             $txidFields     = array_map('trim', explode(',', $extraParams['response_txid_field'] ?? 'tnx_id'));
             
             // Build the base request params
@@ -207,9 +212,13 @@ class RechargeGateway {
             } else {
                 $parsed = json_decode($response, true);
                 if (json_last_error() === JSON_ERROR_NONE) {
+                    // Auto-unwrap .NET ASMX WebService responses: { "d": { "__type": "...", ... } }
+                    if (isset($parsed['d']) && is_array($parsed['d'])) {
+                        $parsed = $parsed['d'];
+                    }
                     $parsedStatus = strtoupper(trim($parsed[$statusField] ?? ''));
                     foreach ($txidFields as $tf) { $parsedTxid = $parsed[$tf] ?? null; if (!empty($parsedTxid)) break; }
-                    $parsedMsg = $parsed['message'] ?? $parsed['msg'] ?? $parsed['remark'] ?? '';
+                    $parsedMsg = $parsed['message'] ?? $parsed['msg'] ?? $parsed['remark'] ?? $parsed['ec'] ?? '';
                 }
             }
             

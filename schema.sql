@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS admins (
     id INT AUTO_INCREMENT PRIMARY KEY,
     username VARCHAR(50) UNIQUE NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
+    wallet_balance DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
@@ -174,4 +175,17 @@ CREATE TABLE IF NOT EXISTS transaction_status_events (
     callback_response TEXT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS admin_wallet_logs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_id INT NULL,
+    amount DECIMAL(15, 4) NOT NULL,
+    balance_before DECIMAL(15, 4) NOT NULL,
+    balance_after DECIMAL(15, 4) NOT NULL,
+    type ENUM('Credit', 'Debit', 'Transfer_Out', 'Transfer_In') NOT NULL,
+    description VARCHAR(255) NOT NULL,
+    vendor_id INT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (vendor_id) REFERENCES vendors(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;

@@ -316,6 +316,40 @@ function getDBConnection()
             ) ENGINE=InnoDB;
         ");
 
+        // Self-healing database migration: Alter admins table to add wallet_balance column if not exists
+        try {
+            $pdo->exec("ALTER TABLE admins ADD COLUMN wallet_balance DECIMAL(15, 2) NOT NULL DEFAULT 0.00");
+        } catch (Exception $e) {
+            // Column already exists, ignore
+        }
+
+        // Self-healing database migration: Create admin_wallet_logs table
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS admin_wallet_logs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                admin_id INT NULL,
+                amount DECIMAL(15, 4) NOT NULL,
+                balance_before DECIMAL(15, 4) NOT NULL,
+                balance_after DECIMAL(15, 4) NOT NULL,
+                type ENUM('Credit', 'Debit', 'Transfer_Out', 'Transfer_In') NOT NULL,
+                description VARCHAR(255) NOT NULL,
+                vendor_id INT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (vendor_id) REFERENCES vendors(id) ON DELETE SET NULL
+            ) ENGINE=InnoDB;
+        ");
+
+        // Ensure default admin user row exists
+        try {
+            $checkAdmin = $pdo->query("SELECT id FROM admins LIMIT 1");
+            if ($checkAdmin && $checkAdmin->rowCount() === 0) {
+                $defaultPass = password_hash('admin123', PASSWORD_DEFAULT);
+                $pdo->exec("INSERT INTO admins (username, password_hash, wallet_balance) VALUES ('admin', '$defaultPass', 0.00)");
+            }
+        } catch (Exception $e) {
+            // Ignore
+        }
+
         return $pdo;
     } catch (PDOException $e) {
         header('Content-Type: application/json; charset=utf-8');

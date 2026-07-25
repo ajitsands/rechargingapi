@@ -51,7 +51,7 @@ Log in to the Admin Dashboard, go to **Settings**, scroll down to **API 3 / Cust
 | `refid` | `system_txid` | Your unique transaction reference ID |
 | `username` | `api_username` | (Optional) Only sent when configured |
 
-**Response JSON:**
+**Response JSON:**z
 ```json
 {
   "status": "SUCCESS",

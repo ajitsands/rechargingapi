@@ -85,6 +85,12 @@ if (Auth::isAdminLoggedIn()) {
         }
     } catch (Exception $e) { }
     
+    // Fetch Admin Main Wallet balance
+    $adminWalletBalance = 0.00;
+    try {
+        $adminWalletBalance = Wallet::getAdminBalance();
+    } catch (Exception $e) { }
+    
     $suspensionReason = null;
     $upcomingBill = null;
     
@@ -204,7 +210,7 @@ if (Auth::isAdminLoggedIn()) {
         }
     }
     
-    // ACTION: Fund Wallet (Credit/Debit) — PRG pattern to prevent duplicate on refresh
+    // ACTION: Fund Vendor Wallet (Credit/Debit linked with Admin Main Wallet)
     if ($action === 'fund_wallet') {
         $vendorId = (int)($_POST['vendor_id'] ?? 0);
         $amount = (float)($_POST['amount'] ?? 0);
@@ -215,17 +221,68 @@ if (Auth::isAdminLoggedIn()) {
             $_SESSION['flash_error'] = 'Please select a valid Vendor and enter a positive amount.';
         } else {
             try {
-                $finalAmount = ($type === 'Credit') ? $amount : -$amount;
-                $desc = !empty($remarks) ? $remarks : ($type === 'Credit' ? "Balance manual credit by admin" : "Balance manual debit by admin");
-                
-                $newBal = Wallet::adjustBalance($vendorId, $finalAmount, $desc, $type);
-                $_SESSION['flash_success'] = "Wallet balance adjusted successfully! New balance: ₹" . number_format($newBal, 2);
+                $res = Wallet::transferAdminToVendor($vendorId, $amount, $type, $remarks);
+                if ($type === 'Credit') {
+                    $_SESSION['flash_success'] = "Transferred ₹" . number_format($amount, 2) . " from Admin Main Wallet to Vendor '{$res['vendor_name']}'! Vendor New Balance: ₹" . number_format($res['vendor_balance'], 2) . " | Admin Main Wallet Balance: ₹" . number_format($res['admin_balance'], 2);
+                } else {
+                    $_SESSION['flash_success'] = "Returned ₹" . number_format($amount, 2) . " from Vendor '{$res['vendor_name']}' to Admin Main Wallet! Vendor New Balance: ₹" . number_format($res['vendor_balance'], 2) . " | Admin Main Wallet Balance: ₹" . number_format($res['admin_balance'], 2);
+                }
             } catch (Exception $e) {
                 $_SESSION['flash_error'] = $e->getMessage();
             }
         }
-        // POST → Redirect → GET: prevents re-submission on browser refresh
         header("Location: index.php?view=dashboard");
+        exit;
+    }
+
+    // ACTION: Admin Own Wallet Adjustment (Credit/Debit)
+    if ($action === 'admin_fund_own_wallet') {
+        $amount = (float)($_POST['amount'] ?? 0);
+        $type = $_POST['type'] ?? 'Credit'; // Credit (Add) or Debit (Return/Deduct)
+        $remarks = trim($_POST['remarks'] ?? '');
+        
+        if ($amount <= 0) {
+            $_SESSION['flash_error'] = 'Please enter a valid positive amount.';
+        } else {
+            try {
+                $finalAmount = ($type === 'Credit') ? $amount : -$amount;
+                $desc = !empty($remarks) ? $remarks : ($type === 'Credit' ? "Manual credit to Admin Main Wallet" : "Manual debit/return from Admin Main Wallet");
+                
+                $newBal = Wallet::adjustAdminBalance($finalAmount, $desc, $type);
+                $_SESSION['flash_success'] = "Admin Main Wallet updated successfully! New Balance: ₹" . number_format($newBal, 2);
+            } catch (Exception $e) {
+                $_SESSION['flash_error'] = $e->getMessage();
+            }
+        }
+        header("Location: index.php?view=dashboard");
+        exit;
+    }
+
+    // ACTION: Get Admin Wallet Ledger (AJAX JSON)
+    if ($action === 'get_admin_ledger') {
+        header('Content-Type: application/json');
+        try {
+            $stmt = $db->query("
+                SELECT al.*, v.company_name, v.username as vendor_username
+                FROM admin_wallet_logs al
+                LEFT JOIN vendors v ON al.vendor_id = v.id
+                ORDER BY al.id DESC
+                LIMIT 250
+            ");
+            $logs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            
+            foreach ($logs as &$log) {
+                $log['amount_formatted'] = number_format((float)$log['amount'], 4);
+                $log['balance_before_formatted'] = number_format((float)$log['balance_before'], 4);
+                $log['balance_after_formatted'] = number_format((float)$log['balance_after'], 4);
+                $log['date_formatted'] = date('Y-m-d H:i:s', strtotime($log['created_at']));
+                $log['vendor_name'] = !empty($log['company_name']) ? $log['company_name'] : ($log['vendor_username'] ?? '-');
+            }
+            
+            echo json_encode(['success' => true, 'logs' => $logs]);
+        } catch (Exception $e) {
+            echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+        }
         exit;
     }
     
@@ -1498,6 +1555,12 @@ if (Auth::isAdminLoggedIn()) {
                     </h1>
                 </div>
                 <div class="header-actions">
+                    <div class="wallet-badge-card" style="background: rgba(139, 92, 246, 0.12); border-color: rgba(139, 92, 246, 0.35); box-shadow: 0 0 15px rgba(139, 92, 246, 0.08); cursor: pointer;" onclick="openAdminWalletModal()" title="Manage Admin Own Wallet & Audit Ledger">
+                        <span class="wallet-badge-label" style="color: #a78bfa;">Admin Main Wallet</span>
+                        <span class="wallet-badge-value" style="color: #c4b5fd;">₹<?php echo number_format($adminWalletBalance, 2); ?></span>
+                        <button type="button" class="btn btn-sm btn-cyan" style="margin-left: 0.35rem; padding: 0.2rem 0.55rem; font-size: 0.72rem; border-radius: 6px; font-weight: 600;">Manage</button>
+                    </div>
+
                     <div class="wallet-badge-card" style="<?php echo $totalSoftwareRentDue > 0 ? 'background: rgba(244, 63, 94, 0.1); border-color: rgba(244, 63, 94, 0.25); box-shadow: 0 0 15px rgba(244, 63, 94, 0.05);' : 'background: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.25); box-shadow: 0 0 15px rgba(16, 185, 129, 0.05);'; ?>">
                         <span class="wallet-badge-label" style="<?php echo $totalSoftwareRentDue > 0 ? 'color: var(--color-failed);' : 'color: var(--color-success);'; ?>">Software Rent Due</span>
                         <span class="wallet-badge-value" style="<?php echo $totalSoftwareRentDue > 0 ? 'color: var(--color-failed);' : 'color: var(--color-success);'; ?>">₹<?php echo number_format($totalSoftwareRentDue, 2); ?></span>
@@ -1687,7 +1750,11 @@ if (Auth::isAdminLoggedIn()) {
                 <!-- FUND WALLET MODAL -->
                 <div class="modal-overlay" id="fund-modal">
                     <div class="modal-content">
-                        <h3 class="modal-title">Adjust Wallet Balance</h3>
+                        <h3 class="modal-title">Fund Vendor Wallet</h3>
+                        <div style="background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.25); padding: 0.6rem 0.85rem; border-radius: 8px; margin-bottom: 1.25rem; font-size: 0.82rem; color: #c4b5fd;">
+                            ℹ️ <strong>Admin Main Wallet Balance:</strong> ₹<?php echo number_format($adminWalletBalance, 2); ?>
+                            <div style="font-size: 0.76rem; opacity: 0.85; margin-top: 0.2rem;">Crediting a vendor will deduct from Admin Main Wallet. Debiting a vendor will return funds to Admin Main Wallet.</div>
+                        </div>
                         <form action="index.php?view=dashboard" method="POST">
                             <input type="hidden" name="action" value="fund_wallet">
                             <input type="hidden" name="vendor_id" id="fund-vendor-id">
@@ -1701,8 +1768,8 @@ if (Auth::isAdminLoggedIn()) {
                                 <div class="form-group">
                                     <label class="form-label">Operation Type</label>
                                     <select name="type" class="form-control">
-                                        <option value="Credit">Credit (Add Funds)</option>
-                                        <option value="Debit">Debit (Deduct Funds)</option>
+                                        <option value="Credit">Credit (Add Funds from Admin Wallet)</option>
+                                        <option value="Debit">Debit (Return Funds to Admin Wallet)</option>
                                     </select>
                                 </div>
                                 <div class="form-group">
@@ -1721,6 +1788,89 @@ if (Auth::isAdminLoggedIn()) {
                                 <button type="submit" class="btn btn-cyan">Execute Wallet Change</button>
                             </div>
                         </form>
+                    </div>
+                </div>
+
+                <!-- ADMIN MAIN WALLET MODAL -->
+                <div class="modal-overlay" id="admin-wallet-modal">
+                    <div class="modal-content" style="max-width: 850px; width: 95%;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.75rem;">
+                            <h3 class="modal-title" style="margin: 0; display: flex; align-items: center; gap: 0.5rem;">
+                                <span>👛</span> Admin Main Wallet Management
+                            </h3>
+                            <button type="button" class="btn btn-sm" onclick="closeAdminWalletModal()" style="padding: 0.3rem 0.7rem; font-weight: 600;">✕ Close</button>
+                        </div>
+
+                        <!-- Current Balance Box -->
+                        <div style="background: linear-gradient(135deg, rgba(139, 92, 246, 0.2), rgba(99, 102, 241, 0.12)); border: 1px solid rgba(139, 92, 246, 0.4); padding: 1.25rem; border-radius: 12px; margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                            <div>
+                                <div style="font-size: 0.78rem; text-transform: uppercase; font-weight: 700; color: #a78bfa; letter-spacing: 0.5px;">Current Admin Main Wallet Balance</div>
+                                <div style="font-size: 2.1rem; font-weight: 800; color: #ffffff; margin-top: 0.2rem; font-family: var(--font-heading);">₹<?php echo number_format($adminWalletBalance, 2); ?></div>
+                            </div>
+                            <button type="button" class="btn btn-cyan" onclick="toggleAdminFundForm()" id="btn-toggle-admin-form" style="padding: 0.6rem 1.25rem; font-weight: 700;">+ Add / Return Funds</button>
+                        </div>
+
+                        <!-- Add/Return Funds Form (Collapsible) -->
+                        <div id="admin-fund-form-container" style="display: none; background: rgba(0, 0, 0, 0.2); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 12px; padding: 1.25rem; margin-bottom: 1.5rem;">
+                            <h4 style="margin-top: 0; margin-bottom: 1rem; font-size: 1rem; color: var(--accent-cyan); display: flex; align-items: center; gap: 0.4rem;">
+                                <span>💳</span> Direct Admin Main Wallet Transaction
+                            </h4>
+                            <form action="index.php?view=dashboard" method="POST">
+                                <input type="hidden" name="action" value="admin_fund_own_wallet">
+                                <div class="grid-cols-2">
+                                    <div class="form-group">
+                                        <label class="form-label">Action Type</label>
+                                        <select name="type" class="form-control" style="font-weight: 600;">
+                                            <option value="Credit">Credit (Add Capital / Deposit to Admin Wallet)</option>
+                                            <option value="Debit">Debit (Withdraw / Return Funds from Admin Wallet)</option>
+                                        </select>
+                                    </div>
+                                    <div class="form-group">
+                                        <label class="form-label">Amount (₹)</label>
+                                        <input type="number" step="0.01" min="0.01" name="amount" class="form-control" placeholder="5000.00" required style="font-weight: 700;">
+                                    </div>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label">Transaction Remarks / Reason</label>
+                                    <input type="text" name="remarks" class="form-control" placeholder="e.g. Added capital via Bank Deposit / Self investment">
+                                </div>
+                                <div style="display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 1rem;">
+                                    <button type="button" class="btn" onclick="toggleAdminFundForm()">Cancel</button>
+                                    <button type="submit" class="btn btn-cyan" style="font-weight: 700;">Submit Wallet Transaction</button>
+                                </div>
+                            </form>
+                        </div>
+
+                        <!-- Admin Wallet Ledger Table -->
+                        <div>
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
+                                <h4 style="margin: 0; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent-cyan); font-weight: 700;">Admin Wallet Audit Ledger</h4>
+                                <button type="button" class="btn btn-sm" onclick="fetchAdminLedger()" style="padding: 0.25rem 0.65rem; font-size: 0.78rem;">🔄 Refresh Ledger</button>
+                            </div>
+                            <div style="max-height: 350px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; background: rgba(0,0,0,0.15);">
+                                <table class="table" style="margin: 0; font-size: 0.83rem;">
+                                    <thead>
+                                        <tr style="background: rgba(0,0,0,0.4); position: sticky; top: 0; z-index: 2;">
+                                            <th style="padding: 0.6rem 0.8rem;">#</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Date & Time</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Type</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Amount (₹)</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Before (₹)</th>
+                                            <th style="padding: 0.6rem 0.8rem;">After (₹)</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Vendor Partner</th>
+                                            <th style="padding: 0.6rem 0.8rem;">Description</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="admin-ledger-tbody">
+                                        <tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-muted);"><span class="ledger-loader"></span> Loading Admin Wallet Ledger...</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="modal-footer" style="margin-top: 1.25rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem;">
+                            <button type="button" class="btn" onclick="closeAdminWalletModal()" style="font-weight: 600;">Close</button>
+                        </div>
                     </div>
                 </div>
                 
@@ -2095,6 +2245,76 @@ if (Auth::isAdminLoggedIn()) {
                 }
                 function closeFundModal() {
                     document.getElementById('fund-modal').classList.remove('active');
+                }
+
+                function openAdminWalletModal() {
+                    const modal = document.getElementById('admin-wallet-modal');
+                    if (modal) {
+                        modal.style.display = 'flex';
+                        modal.classList.add('active');
+                        fetchAdminLedger();
+                    }
+                }
+                function closeAdminWalletModal() {
+                    const modal = document.getElementById('admin-wallet-modal');
+                    if (modal) {
+                        modal.style.display = 'none';
+                        modal.classList.remove('active');
+                    }
+                }
+                function toggleAdminFundForm() {
+                    const form = document.getElementById('admin-fund-form-container');
+                    const btn = document.getElementById('btn-toggle-admin-form');
+                    if (!form) return;
+                    if (form.style.display === 'none' || form.style.display === '') {
+                        form.style.display = 'block';
+                        if (btn) btn.innerText = '✕ Close Form';
+                    } else {
+                        form.style.display = 'none';
+                        if (btn) btn.innerText = '+ Add / Return Funds';
+                    }
+                }
+                function fetchAdminLedger() {
+                    const tbody = document.getElementById('admin-ledger-tbody');
+                    if (!tbody) return;
+                    tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 2rem; color: var(--text-muted);"><span class="ledger-loader"></span> Loading Admin Wallet Ledger...</td></tr>';
+                    
+                    fetch('index.php?action=get_admin_ledger')
+                        .then(res => res.json())
+                        .then(data => {
+                            if (!data.success) {
+                                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: #f43f5e;">Error loading ledger: ' + (data.error || 'Unknown error') + '</td></tr>';
+                                return;
+                            }
+                            if (!data.logs || data.logs.length === 0) {
+                                tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: var(--text-muted);">No wallet activity logged yet.</td></tr>';
+                                return;
+                            }
+                            let html = '';
+                            data.logs.forEach(log => {
+                                let badgeStyle = 'background: rgba(16, 185, 129, 0.15); color: #10b981; border: 1px solid rgba(16, 185, 129, 0.3);';
+                                if (log.type === 'Debit' || log.type === 'Transfer_Out') {
+                                    badgeStyle = 'background: rgba(244, 63, 94, 0.15); color: #f43f5e; border: 1px solid rgba(244, 63, 94, 0.3);';
+                                }
+                                
+                                let amountPrefix = (log.type === 'Credit' || log.type === 'Transfer_In') ? '+' : '-';
+                                
+                                html += `<tr>
+                                    <td style="padding: 0.5rem 0.8rem; font-weight: 600;">#${log.id}</td>
+                                    <td style="padding: 0.5rem 0.8rem; white-space: nowrap; font-size: 0.78rem;">${log.date_formatted}</td>
+                                    <td style="padding: 0.5rem 0.8rem;"><span class="badge" style="${badgeStyle} font-size: 0.72rem;">${log.type}</span></td>
+                                    <td style="padding: 0.5rem 0.8rem; font-weight: 700;">${amountPrefix}₹${log.amount_formatted}</td>
+                                    <td style="padding: 0.5rem 0.8rem;">₹${log.balance_before_formatted}</td>
+                                    <td style="padding: 0.5rem 0.8rem;">₹${log.balance_after_formatted}</td>
+                                    <td style="padding: 0.5rem 0.8rem; font-weight: 600;">${log.vendor_name ? log.vendor_name : '-'}</td>
+                                    <td style="padding: 0.5rem 0.8rem;">${log.description}</td>
+                                </tr>`;
+                            });
+                            tbody.innerHTML = html;
+                        })
+                        .catch(err => {
+                            tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; padding: 1.5rem; color: #f43f5e;">Failed to fetch ledger logs.</td></tr>';
+                        });
                 }
                 
                 // Global theme toggle controls have been moved to the bottom global unconditional script block so they are accessible on all menu views.

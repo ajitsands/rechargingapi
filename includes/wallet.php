@@ -33,7 +33,10 @@ class Wallet {
     public static function adjustBalance($vendorId, $amount, $description, $type = 'Credit', $txnId = null) {
         $db = getDBConnection();
         
-        $db->beginTransaction();
+        $inTxn = $db->inTransaction();
+        if (!$inTxn) {
+            $db->beginTransaction();
+        }
         try {
             // Lock the vendor row for update to prevent concurrent race conditions
             $lockQuery = "SELECT wallet_balance FROM vendors WHERE id = ?";
@@ -75,10 +78,167 @@ class Wallet {
                 $txnId
             ]);
             
-            $db->commit();
+            if (!$inTxn) {
+                $db->commit();
+            }
             return $balanceAfter;
         } catch (Exception $e) {
-            $db->rollBack();
+            if (!$inTxn && $db->inTransaction()) {
+                $db->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Get the current Admin Main Wallet balance
+     * 
+     * @param int $adminId Optional admin id, defaults to 1
+     * @return float
+     */
+    public static function getAdminBalance($adminId = 1) {
+        $db = getDBConnection();
+        $stmt = $db->prepare("SELECT wallet_balance FROM admins WHERE id = ?");
+        $stmt->execute([$adminId]);
+        $admin = $stmt->fetch();
+        if (!$admin) {
+            $stmt = $db->query("SELECT wallet_balance FROM admins ORDER BY id ASC LIMIT 1");
+            $admin = $stmt ? $stmt->fetch() : null;
+        }
+        return $admin ? (float)$admin['wallet_balance'] : 0.0;
+    }
+
+    /**
+     * Adjust Admin Main Wallet balance (Credit / Debit / Transfer_Out / Transfer_In)
+     * 
+     * @param float $amount Amount to adjust (positive for Credit, negative for Debit)
+     * @param string $description Reason for transaction
+     * @param string $type Credit, Debit, Transfer_Out, or Transfer_In
+     * @param int|null $vendorId Target vendor ID if applicable
+     * @param int $adminId Admin ID, defaults to 1
+     * @return float New balance
+     * @throws Exception if insufficient balance
+     */
+    public static function adjustAdminBalance($amount, $description, $type = 'Credit', $vendorId = null, $adminId = 1) {
+        $db = getDBConnection();
+        
+        $inTxn = $db->inTransaction();
+        if (!$inTxn) {
+            $db->beginTransaction();
+        }
+        
+        try {
+            // Lock the admin row for update
+            $lockQuery = "SELECT id, wallet_balance FROM admins WHERE id = ?";
+            if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite') {
+                $lockQuery .= " FOR UPDATE";
+            }
+            $stmt = $db->prepare($lockQuery);
+            $stmt->execute([$adminId]);
+            $admin = $stmt->fetch();
+            
+            if (!$admin) {
+                $firstStmt = $db->query("SELECT id, wallet_balance FROM admins ORDER BY id ASC LIMIT 1");
+                $admin = $firstStmt ? $firstStmt->fetch() : null;
+                if (!$admin) {
+                    throw new Exception("Admin account not found.");
+                }
+                $adminId = $admin['id'];
+            }
+            
+            $balanceBefore = (float)$admin['wallet_balance'];
+            $balanceAfter = $balanceBefore + (float)$amount;
+            
+            if ($balanceAfter < 0) {
+                throw new Exception("Insufficient Admin Main Wallet balance. Current: ₹" . number_format($balanceBefore, 2) . ", Required: ₹" . number_format(abs($amount), 2));
+            }
+            
+            // Update admin wallet balance
+            $updateStmt = $db->prepare("UPDATE admins SET wallet_balance = ? WHERE id = ?");
+            $updateStmt->execute([$balanceAfter, $adminId]);
+            
+            // Insert admin wallet log
+            $logStmt = $db->prepare("
+                INSERT INTO admin_wallet_logs (admin_id, amount, balance_before, balance_after, type, description, vendor_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ");
+            $logStmt->execute([
+                $adminId,
+                $amount,
+                $balanceBefore,
+                $balanceAfter,
+                $type,
+                $description,
+                $vendorId
+            ]);
+            
+            if (!$inTxn) {
+                $db->commit();
+            }
+            return $balanceAfter;
+        } catch (Exception $e) {
+            if (!$inTxn && $db->inTransaction()) {
+                $db->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Atomically transfer funds between Admin Main Wallet and Vendor Wallet
+     * 
+     * @param int $vendorId Target vendor ID
+     * @param float $amount Amount (must be positive)
+     * @param string $type 'Credit' (Admin -> Vendor) or 'Debit' (Vendor -> Admin)
+     * @param string $remarks Optional notes
+     * @param int $adminId Admin ID
+     * @return array Array with vendor new balance and admin new balance
+     * @throws Exception
+     */
+    public static function transferAdminToVendor($vendorId, $amount, $type = 'Credit', $remarks = '', $adminId = 1) {
+        if ($amount <= 0) {
+            throw new Exception("Please enter a valid positive amount.");
+        }
+        
+        $db = getDBConnection();
+        $db->beginTransaction();
+        
+        try {
+            // Get vendor details
+            $vStmt = $db->prepare("SELECT id, company_name, username FROM vendors WHERE id = ?");
+            $vStmt->execute([$vendorId]);
+            $vendor = $vStmt->fetch();
+            if (!$vendor) {
+                throw new Exception("Vendor with ID {$vendorId} not found.");
+            }
+            $vendorName = !empty($vendor['company_name']) ? $vendor['company_name'] : $vendor['username'];
+            
+            if ($type === 'Credit') {
+                // Admin -> Vendor: Deduct from Admin Wallet, Credit to Vendor Wallet
+                $adminDesc = "Fund transfer to Vendor {$vendorName} (ID: {$vendorId})" . ($remarks ? " - {$remarks}" : "");
+                $adminBalAfter = self::adjustAdminBalance(-$amount, $adminDesc, 'Transfer_Out', $vendorId, $adminId);
+                
+                $vendorDesc = !empty($remarks) ? $remarks : "Balance funded from Admin Main Wallet";
+                $vendorBalAfter = self::adjustBalance($vendorId, $amount, $vendorDesc, 'Credit');
+            } else {
+                // Vendor -> Admin: Deduct from Vendor Wallet, Credit to Admin Wallet
+                $vendorDesc = !empty($remarks) ? $remarks : "Balance returned to Admin Main Wallet";
+                $vendorBalAfter = self::adjustBalance($vendorId, -$amount, $vendorDesc, 'Debit');
+                
+                $adminDesc = "Fund return from Vendor {$vendorName} (ID: {$vendorId})" . ($remarks ? " - {$remarks}" : "");
+                $adminBalAfter = self::adjustAdminBalance($amount, $adminDesc, 'Transfer_In', $vendorId, $adminId);
+            }
+            
+            $db->commit();
+            return [
+                'vendor_balance' => $vendorBalAfter,
+                'admin_balance' => $adminBalAfter,
+                'vendor_name' => $vendorName
+            ];
+        } catch (Exception $e) {
+            if ($db->inTransaction()) {
+                $db->rollBack();
+            }
             throw $e;
         }
     }
