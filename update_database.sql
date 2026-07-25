@@ -34,3 +34,19 @@ SET api_display_name = 'Ambika API3',
     extra_params = '{"request_method":"GET","request_format":"form","field_token":"token","field_mobile":"mobile","field_operator":"operator","operator_value_type":"string","field_amount":"amount","field_refid":"refid","field_extra":"","response_format":"json","response_status_field":"status","response_success_values":"SUCCESS,SUCCESSFUL,SUCCESSFULL,SUCCESS1,1,TRUE,OK","response_failed_values":"FAILED,FAIL,FAILURE,ERROR,2,FALSE,0","response_txid_field":"operatorid,lapuid,txnid,txid"}' 
 WHERE api_provider = 'api3' AND (extra_params IS NULL OR extra_params = '');
 
+-- 5. Admin Main Wallet & Ledger Updates
+ALTER TABLE admins ADD COLUMN IF NOT EXISTS wallet_balance DECIMAL(15, 2) NOT NULL DEFAULT 0.00;
+
+CREATE TABLE IF NOT EXISTS admin_wallet_logs (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    admin_id INT NULL,
+    amount DECIMAL(15, 4) NOT NULL,
+    balance_before DECIMAL(15, 4) NOT NULL,
+    balance_after DECIMAL(15, 4) NOT NULL,
+    type ENUM('Credit', 'Debit', 'Transfer_Out', 'Transfer_In') NOT NULL,
+    description VARCHAR(255) NOT NULL,
+    vendor_id INT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (vendor_id) REFERENCES vendors(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
