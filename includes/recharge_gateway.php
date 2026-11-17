@@ -139,9 +139,20 @@ class RechargeGateway {
                 $reqParams = array_merge($reqParams, $extraFixed);
             }
             
-            // Merge in any product-specific extra parameters (e.g. {"is_stv": "true"})
+            // Merge in any product-specific extra parameters (supports per-provider overrides via by_provider)
             if (is_array($productExtraParams)) {
-                $reqParams = array_merge($reqParams, $productExtraParams);
+                $providerOverrides = $productExtraParams['by_provider'][$apiProvider] ?? null;
+                unset($productExtraParams['by_provider']);
+                if (!empty($productExtraParams)) {
+                    // Only apply legacy flat is_stv if the active API provider defines is_stv in field_extra
+                    if (array_key_exists('is_stv', $productExtraParams) && (!is_array($extraFixed) || !array_key_exists('is_stv', $extraFixed))) {
+                        unset($productExtraParams['is_stv']);
+                    }
+                    $reqParams = array_merge($reqParams, $productExtraParams);
+                }
+                if (is_array($providerOverrides)) {
+                    $reqParams = array_merge($reqParams, $providerOverrides);
+                }
             }
             
             // Sandbox mock: if token contains MOCK, return a simulated success

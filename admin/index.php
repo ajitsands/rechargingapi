@@ -648,10 +648,11 @@ if (Auth::isAdminLoggedIn()) {
         }
     }
     
-    // ACTION: Update Product Provider-Specific Codes
+    // ACTION: Update Product Provider-Specific Codes & Per-API Extra Params (e.g. is_stv)
     if ($action === 'update_provider_codes') {
         $productId = (int)($_POST['product_id'] ?? 0);
         $providerCodes = $_POST['provider_codes'] ?? []; // Map of api_provider => operator code
+        $providerIsStv = $_POST['provider_is_stv'] ?? []; // Map of api_provider => '' | 'true' | 'false'
         
         if ($productId > 0) {
             // Filter empty keys or values
@@ -666,19 +667,45 @@ if (Auth::isAdminLoggedIn()) {
             $jsonStr = !empty($cleanMap) ? json_encode($cleanMap) : null;
             
             try {
-                $stmt = $db->prepare("UPDATE products SET provider_codes = ? WHERE id = ?");
-                $stmt->execute([$jsonStr, $productId]);
+                // Merge per-provider is_stv overrides into products.extra_params['by_provider']
+                $prodDetail = $db->prepare("SELECT api_provider, extra_params FROM products WHERE id = ?");
+                $prodDetail->execute([$productId]);
+                $prodRow = $prodDetail->fetch();
+                $activeProvider = $prodRow['api_provider'] ?? null;
+                $existingExtra = !empty($prodRow['extra_params']) ? json_decode($prodRow['extra_params'], true) : [];
+                if (!is_array($existingExtra)) {
+                    $existingExtra = [];
+                }
+                if (!isset($existingExtra['by_provider']) || !is_array($existingExtra['by_provider'])) {
+                    $existingExtra['by_provider'] = [];
+                }
+
+                foreach ($providerIsStv as $prov => $stvVal) {
+                    $stvVal = trim((string)$stvVal);
+                    if ($stvVal === 'true' || $stvVal === 'false') {
+                        $existingExtra['by_provider'][$prov]['is_stv'] = $stvVal;
+                    } else {
+                        unset($existingExtra['by_provider'][$prov]['is_stv']);
+                        if (empty($existingExtra['by_provider'][$prov])) {
+                            unset($existingExtra['by_provider'][$prov]);
+                        }
+                    }
+                }
+                if (empty($existingExtra['by_provider'])) {
+                    unset($existingExtra['by_provider']);
+                }
+                $extraParamsJson = !empty($existingExtra) ? json_encode($existingExtra) : null;
+
+                $stmt = $db->prepare("UPDATE products SET provider_codes = ?, extra_params = ? WHERE id = ?");
+                $stmt->execute([$jsonStr, $extraParamsJson, $productId]);
                 
                 // Set the default company_id to the currently selected API provider's code if it exists (for backward compatibility)
-                $prodDetail = $db->prepare("SELECT api_provider FROM products WHERE id = ?");
-                $prodDetail->execute([$productId]);
-                $activeProvider = $prodDetail->fetchColumn();
                 if ($activeProvider && isset($cleanMap[$activeProvider]) && is_numeric($cleanMap[$activeProvider])) {
                     $updCompany = $db->prepare("UPDATE products SET company_id = ? WHERE id = ?");
                     $updCompany->execute([(int)$cleanMap[$activeProvider], $productId]);
                 }
                 
-                $successMsg = "Operator mapping codes updated successfully!";
+                $successMsg = "Operator mapping codes & API parameters updated successfully!";
             } catch (Exception $e) {
                 $errorMsg = "Failed to update operator codes: " . $e->getMessage();
             }
@@ -1231,7 +1258,7 @@ if (Auth::isAdminLoggedIn()) {
         $allCategories = $db->query("SELECT * FROM categories ORDER BY name ASC")->fetchAll();
         
         // Fetch all global API providers for dropdowns
-        $allApiProviders = $db->query("SELECT id, api_provider, api_display_name FROM api_settings WHERE vendor_id IS NULL AND status = 'active' ORDER BY id ASC")->fetchAll();
+        $allApiProviders = $db->query("SELECT id, api_provider, api_display_name, extra_params FROM api_settings WHERE vendor_id IS NULL AND status = 'active' ORDER BY id ASC")->fetchAll();
     }
     
     if ($view === 'transactions') {
@@ -2764,7 +2791,7 @@ if (Auth::isAdminLoggedIn()) {
                                             <td>
                                                 <div style="display: flex; flex-direction: column; align-items: center; gap: 0.25rem;">
                                                     <input type="text" name="company_id" id="company-id-<?php echo $p['id']; ?>" class="form-control" value="<?php echo htmlspecialchars($p['company_id'] ?? '1'); ?>" style="width: 70px; text-align: center; padding: 0.4rem;" required>
-                                                    <a href="javascript:void(0)" onclick='openProviderCodesModal(<?php echo $p['id']; ?>, "<?php echo addslashes(htmlspecialchars($p['name'])); ?>", <?php echo htmlspecialchars(json_encode($p['provider_codes'] ?? '{}')); ?>)' style="font-size: 0.72rem; color: var(--accent-cyan); text-decoration: none; font-weight: 600;" title="Manage Operator Codes for each API Provider">⚙️ Map APIs</a>
+                                                    <a href="javascript:void(0)" onclick='openProviderCodesModal(<?php echo $p['id']; ?>, "<?php echo addslashes(htmlspecialchars($p['name'])); ?>", <?php echo htmlspecialchars(json_encode($p['provider_codes'] ?? '{}')); ?>, <?php echo htmlspecialchars(json_encode($p['extra_params'] ?? '{}')); ?>)' style="font-size: 0.72rem; color: var(--accent-cyan); text-decoration: none; font-weight: 600;" title="Manage Operator Codes & API Parameters for each API Provider">⚙️ Map APIs</a>
                                                 </div>
                                             </td>
                                             <td>
@@ -2915,13 +2942,26 @@ if (Auth::isAdminLoggedIn()) {
                             <div style="max-height: 320px; overflow-y: auto; padding-right: 0.5rem; margin-bottom: 1rem; display: flex; flex-direction: column; gap: 0.25rem;">
                                 <?php foreach ($allApiProviders as $gp): 
                                     $gLabel = !empty($gp['api_display_name']) ? $gp['api_display_name'] : strtoupper($gp['api_provider']);
+                                    $gpExtra = !empty($gp['extra_params']) ? json_decode($gp['extra_params'], true) : [];
+                                    $gpFieldExtra = !empty($gpExtra['field_extra']) ? json_decode($gpExtra['field_extra'], true) : [];
+                                    $hasIsStv = is_array($gpFieldExtra) && array_key_exists('is_stv', $gpFieldExtra);
+                                    $defaultStv = $hasIsStv ? (string)$gpFieldExtra['is_stv'] : 'false';
                                 ?>
-                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.75rem 0; border-bottom: 1px solid var(--border-color);">
-                                        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.75rem 0; border-bottom: 1px solid var(--border-color); flex-wrap: wrap;">
+                                        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; min-width: 140px;">
                                             <span style="font-weight: 600; font-size: 0.85rem; color: var(--text-primary);"><?php echo htmlspecialchars($gLabel); ?></span>
                                             <code style="font-size: 0.7rem; opacity: 0.6; background: var(--bg-dark); padding: 0.15rem 0.35rem; border-radius: 4px;"><?php echo htmlspecialchars($gp['api_provider']); ?></code>
                                         </div>
-                                        <input type="text" name="provider_codes[<?php echo htmlspecialchars($gp['api_provider']); ?>]" class="form-control provider-code-input" data-provider="<?php echo htmlspecialchars($gp['api_provider']); ?>" placeholder="e.g. 5 or JIO_PRE" style="width: 180px; margin: 0; padding: 0.4rem 0.6rem; font-size: 0.8rem;">
+                                        <div style="display: flex; align-items: center; gap: 0.5rem;">
+                                            <input type="text" name="provider_codes[<?php echo htmlspecialchars($gp['api_provider']); ?>]" class="form-control provider-code-input" data-provider="<?php echo htmlspecialchars($gp['api_provider']); ?>" placeholder="e.g. 5 or JIO_PRE" style="width: 140px; margin: 0; padding: 0.4rem 0.6rem; font-size: 0.8rem;">
+                                            <?php if ($hasIsStv): ?>
+                                                <select name="provider_is_stv[<?php echo htmlspecialchars($gp['api_provider']); ?>]" class="form-control provider-stv-select" data-provider="<?php echo htmlspecialchars($gp['api_provider']); ?>" style="width: 135px; margin: 0; padding: 0.4rem 0.5rem; font-size: 0.78rem; background: var(--bg-card); color: var(--text-primary); border-color: var(--border-color);" title="Override is_stv for this product on <?php echo htmlspecialchars($gLabel); ?>">
+                                                    <option value="">is_stv: Default (<?php echo htmlspecialchars($defaultStv); ?>)</option>
+                                                    <option value="true">is_stv: true</option>
+                                                    <option value="false">is_stv: false</option>
+                                                </select>
+                                            <?php endif; ?>
+                                        </div>
                                     </div>
                                 <?php endforeach; ?>
                                 <?php if (empty($allApiProviders)): ?>
@@ -2944,16 +2984,25 @@ if (Auth::isAdminLoggedIn()) {
                 </div>
 
                 <script>
-                function openProviderCodesModal(productId, productName, providerCodesJson) {
+                function openProviderCodesModal(productId, productName, providerCodesJson, extraParamsJson) {
                     document.getElementById('pc-product-id').value = productId;
                     document.getElementById('pc-product-name').innerText = productName;
                     
                     const codes = typeof providerCodesJson === 'string' ? JSON.parse(providerCodesJson || '{}') : (providerCodesJson || {});
+                    const extras = typeof extraParamsJson === 'string' ? JSON.parse(extraParamsJson || '{}') : (extraParamsJson || {});
+                    const byProvider = (extras && typeof extras.by_provider === 'object') ? extras.by_provider : {};
                     
                     const inputs = document.querySelectorAll('.provider-code-input');
                     inputs.forEach(input => {
                         const provider = input.dataset.provider;
                         input.value = codes[provider] !== undefined ? codes[provider] : '';
+                    });
+
+                    const stvSelects = document.querySelectorAll('.provider-stv-select');
+                    stvSelects.forEach(sel => {
+                        const provider = sel.dataset.provider;
+                        const val = (byProvider[provider] && byProvider[provider].is_stv !== undefined) ? String(byProvider[provider].is_stv) : '';
+                        sel.value = (val === 'true' || val === 'false') ? val : '';
                     });
                     
                     document.getElementById('provider-codes-modal').classList.add('active');
