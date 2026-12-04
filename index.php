@@ -7,6 +7,7 @@ $installExists = file_exists(__DIR__ . '/install.php');
 
 // Try to load branding name from DB if config exists
 $brandingName = 'Recharge Mediator';
+$brandingLogo = 'uploads/ecpayments_logo.png';
 if ($configExists) {
     try {
         require_once __DIR__ . '/config/db.php';
@@ -20,10 +21,13 @@ if ($configExists) {
         ];
         $testPdo = new PDO($testDsn, DB_USER, DB_PASS, $options);
         
-        $stmt = $testPdo->query("SELECT setting_value FROM global_settings WHERE setting_key = 'branding_name'");
-        $val = $stmt->fetchColumn();
-        if ($val) {
-            $brandingName = $val;
+        $stmt = $testPdo->query("SELECT setting_key, setting_value FROM global_settings");
+        $settings = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+        if (!empty($settings['branding_name'])) {
+            $brandingName = $settings['branding_name'];
+        }
+        if (!empty($settings['branding_logo'])) {
+            $brandingLogo = $settings['branding_logo'];
         }
         $testPdo = null;
     } catch (Exception $e) {
@@ -107,6 +111,15 @@ if ($configExists) {
         .header {
             margin-bottom: 3rem;
             animation: fadeInDown 0.8s ease-out;
+        }
+
+        .header-logo {
+            max-height: 96px;
+            max-width: 240px;
+            width: auto;
+            height: auto;
+            margin-bottom: 1rem;
+            object-fit: contain;
         }
 
         .header h1 {
@@ -401,6 +414,9 @@ if ($configExists) {
     <div class="portal-container">
         
         <div class="header">
+            <?php if (!empty($brandingLogo)): ?>
+                <img src="<?php echo htmlspecialchars($brandingLogo); ?>" class="header-logo" alt="<?php echo htmlspecialchars($brandingName); ?> Logo">
+            <?php endif; ?>
             <h1><?php echo htmlspecialchars($brandingName); ?></h1>
             <p>Select a portal dashboard below to enter the application</p>
         </div>

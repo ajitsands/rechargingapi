@@ -14,7 +14,7 @@ $successMsg = '';
 
 // Fetch branding settings
 $brandingName = 'CyberRecharge Mediator';
-$brandingLogo = '';
+$brandingLogo = 'uploads/ecpayments_logo.png';
 try {
     $brandStmt = $db->query("SELECT * FROM global_settings");
     if ($brandStmt) {
@@ -22,7 +22,7 @@ try {
         if (isset($settings['branding_name']) && $settings['branding_name'] !== '') {
             $brandingName = $settings['branding_name'];
         }
-        if (isset($settings['branding_logo'])) {
+        if (!empty($settings['branding_logo'])) {
             $brandingLogo = $settings['branding_logo'];
         }
     }

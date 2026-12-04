@@ -10,6 +10,23 @@ require_once dirname(__DIR__) . '/includes/billing.php';
 $db = getDBConnection();
 $errorMsg = '';
 $successMsg = '';
+$brandingName = 'Owner Control';
+$brandingLogo = 'uploads/ecpayments_logo.png';
+
+try {
+    $brandStmt = $db->query("SELECT * FROM global_settings");
+    if ($brandStmt) {
+        $settings = $brandStmt->fetchAll(PDO::FETCH_KEY_PAIR);
+        if (!empty($settings['branding_name'])) {
+            $brandingName = $settings['branding_name'];
+        }
+        if (!empty($settings['branding_logo'])) {
+            $brandingLogo = $settings['branding_logo'];
+        }
+    }
+} catch (Exception $e) {
+    // Ignore branding settings if unavailable.
+}
 
 // Handle actions
 $action = $_REQUEST['action'] ?? '';
@@ -256,10 +273,14 @@ if (isset($_SESSION['owner_logged_in']) && $_SESSION['owner_logged_in'] === true
     <div style="background-color: var(--bg-main); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 2rem; background-image: radial-gradient(circle at 10% 20%, rgba(236, 72, 153, 0.08) 0%, transparent 40%), radial-gradient(circle at 80% 70%, rgba(139, 92, 246, 0.08) 0%, transparent 45%);">
         <div class="glass-panel" style="width: 100%; max-width: 420px; padding: 2.5rem; border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.4);">
             <div style="text-align: center; margin-bottom: 2rem;">
-                <div style="width: 72px; height: 72px; margin: 0 auto 1rem; background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)); border-radius: 18px; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 20px rgba(236,72,153,0.3);">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="color: white; width: 38px; height: 38px;">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-                    </svg>
+                <div style="width: 72px; height: 72px; margin: 0 auto 1rem; <?php echo !empty($brandingLogo) ? 'background: none;' : 'background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple)); border-radius: 18px;'; ?> display: flex; align-items: center; justify-content: center; box-shadow: 0 0 20px rgba(236,72,153,0.3);">
+                    <?php if (!empty($brandingLogo)): ?>
+                        <img src="../<?php echo htmlspecialchars($brandingLogo); ?>" style="max-height: 72px; max-width: 100%; border-radius: 8px;" alt="Logo">
+                    <?php else: ?>
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" style="color: white; width: 38px; height: 38px;">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                        </svg>
+                    <?php endif; ?>
                 </div>
                 <h1 style="font-family: 'Plus Jakarta Sans', sans-serif; font-size: 1.5rem; font-weight: 800; color: var(--text-primary); margin-bottom: 0.25rem;">Owner Console</h1>
                 <p style="font-size: 0.85rem; color: var(--text-secondary);">Licensing & Fee Management Portal</p>
@@ -301,10 +322,14 @@ if (isset($_SESSION['owner_logged_in']) && $_SESSION['owner_logged_in'] === true
         <!-- SIDEBAR -->
         <aside class="sidebar" style="border-right-color: var(--border-color);">
             <div class="brand-section">
-                <div class="brand-logo" style="background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple));">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-                    </svg>
+                <div class="brand-logo" style="<?php echo !empty($brandingLogo) ? 'background: none;' : 'background: linear-gradient(135deg, var(--accent-pink), var(--accent-purple));'; ?>">
+                    <?php if (!empty($brandingLogo)): ?>
+                        <img src="../<?php echo htmlspecialchars($brandingLogo); ?>" style="max-height: 38px; max-width: 100%; border-radius: 6px;" alt="Logo">
+                    <?php else: ?>
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                        </svg>
+                    <?php endif; ?>
                 </div>
                 <div class="brand-name">Owner Control</div>
             </div>
